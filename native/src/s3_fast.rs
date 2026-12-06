@@ -489,23 +489,25 @@ fn write_compact_parquet(
                 }
             });
 
-            let mut thrift_col = col.to_thrift();
-            thrift_col.file_path = None;
-            thrift_col.file_offset = new_col_start as i64;
-            thrift_col.offset_index_offset = None;
-            thrift_col.offset_index_length = None;
-            thrift_col.column_index_offset = None;
-            thrift_col.column_index_length = None;
-            if let Some(ref mut meta) = thrift_col.meta_data {
-                meta.data_page_offset = new_data_off;
-                meta.dictionary_page_offset = new_dict_off;
-                meta.index_page_offset = None;
-                meta.bloom_filter_offset = None;
-                meta.bloom_filter_length = None;
-            }
-            let new_col =
-                ColumnChunkMetaData::from_thrift(new_schema_descr.column(new_col_idx), thrift_col)
-                    .map_err(|e| format!("rebuild column metadata: {e}"))?;
+            // parquet >= 57 dropped the to_thrift/from_thrift round trip; the
+            // builder carries every other field (stats, encodings, sizes)
+            // over unchanged. ColumnChunk.file_offset has no setter and keeps
+            // the upstream value: the spec deprecates it and readers locate
+            // pages through the data/dictionary page offsets set here.
+            let new_col = col
+                .clone()
+                .into_builder()
+                .set_data_page_offset(new_data_off)
+                .set_dictionary_page_offset(new_dict_off)
+                .set_index_page_offset(None)
+                .set_bloom_filter_offset(None)
+                .set_bloom_filter_length(None)
+                .set_offset_index_offset(None)
+                .set_offset_index_length(None)
+                .set_column_index_offset(None)
+                .set_column_index_length(None)
+                .build()
+                .map_err(|e| format!("rebuild column metadata: {e}"))?;
             total_uncompressed += col.uncompressed_size();
             new_col_idx += 1;
             new_cols.push(new_col);
@@ -522,7 +524,7 @@ fn write_compact_parquet(
             .set_column_metadata(new_cols)
             .set_num_rows(orig_rg.num_rows())
             .set_total_byte_size(total_uncompressed)
-            .set_ordinal(new_rg_idx as i16)
+            .set_ordinal(new_rg_idx as i32)
             .set_file_offset(new_rg_start as i64)
             .build()
             .map_err(|e| format!("rebuild row group metadata: {e}"))?;
