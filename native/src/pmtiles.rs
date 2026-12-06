@@ -663,25 +663,79 @@ async fn fetch_tiles_dedup_async(
         }
     }
 
-    // Pass 2: fetch all tile payloads concurrently over HTTP/2 (bounded by Semaphore).
-    let mut tile_tasks = Vec::new();
+    // Pass 2: serve cached tiles from disk, and coalesce Hilbert-contiguous
+    // uncached tiles (gap <= 64 KiB, max chunk <= 2 MiB) into ~10x fewer HTTP
+    // Range GETs across the 4-connection hedged pool.
+    let mut out: Vec<(u8, u64, u64, Vec<u8>)> = Vec::with_capacity(tile_locs.len());
+    // (abs_offset, length, z, tx, ty, cache_path)
+    let mut missing: Vec<(u64, u64, u8, u64, u64, PathBuf)> = Vec::new();
     for (z, tx, ty, loc) in tile_locs {
         if let Some((false, toff, tlen)) = loc {
-            let u = url.to_string();
             let tile_path = pm_cache.join(format!("t_{z}_{tx}_{ty}.mvt"));
-            let s = sem.clone();
-            tile_tasks.push(tokio::spawn(async move {
-                let _permit = s.acquire().await.map_err(|e| e.to_string())?;
-                let raw = fetch_cached_range(&u, tile_off + toff, tlen, &tile_path).await?;
-                let mvt = if tile_comp == 2 { gunzip(&raw)? } else { raw };
-                Ok::<(u8, u64, u64, Vec<u8>), String>((z, tx, ty, mvt))
-            }));
+            if let Ok(raw) = fs::read(&tile_path) {
+                if !raw.is_empty() {
+                    let mvt = if tile_comp == 2 { gunzip(&raw)? } else { raw };
+                    out.push((z, tx, ty, mvt));
+                    continue;
+                }
+            }
+            missing.push((tile_off + toff, tlen, z, tx, ty, tile_path));
         }
     }
 
-    let mut out = Vec::with_capacity(tile_tasks.len());
-    for t in tile_tasks {
-        out.push(t.await.map_err(|e| format!("join: {e}"))??);
+    if !missing.is_empty() {
+        missing.sort_by_key(|m| m.0);
+        const TILE_GAP_BYTES: u64 = 64 * 1024;
+        const MAX_CHUNK_BYTES: u64 = 2 * 1024 * 1024;
+        let mut chunks: Vec<(u64, u64, Vec<(u64, u64, u8, u64, u64, PathBuf)>)> = Vec::new();
+        for item in missing {
+            let (off, len) = (item.0, item.1);
+            let end = off + len;
+            if let Some(last) = chunks.last_mut() {
+                let new_end = last.1.max(end);
+                if off <= last.1 + TILE_GAP_BYTES && new_end - last.0 <= MAX_CHUNK_BYTES {
+                    last.1 = new_end;
+                    last.2.push(item);
+                    continue;
+                }
+            }
+            chunks.push((off, end, vec![item]));
+        }
+
+        let _ = fs::create_dir_all(pm_cache);
+        let mut chunk_tasks = Vec::with_capacity(chunks.len());
+        for (cstart, cend, items) in chunks {
+            let u = url.to_string();
+            let s = sem.clone();
+            chunk_tasks.push(tokio::spawn(async move {
+                let _permit = s.acquire().await.map_err(|e| e.to_string())?;
+                let range_hdr = format!("bytes={cstart}-{}", cend - 1);
+                let (buf, _) = get_range_hedged(client(), &u, &range_hdr).await?;
+                let mut decoded = Vec::with_capacity(items.len());
+                for (off, len, z, tx, ty, tile_path) in items {
+                    let rel = (off - cstart) as usize;
+                    let slice = buf
+                        .get(rel..rel + len as usize)
+                        .ok_or_else(|| "coalesced PMTiles slice out of bounds".to_string())?;
+                    let seq = PM_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                    let tmp = tile_path.with_extension(format!("tmp.{seq}"));
+                    if fs::write(&tmp, slice).is_ok() {
+                        let _ = fs::rename(&tmp, &tile_path);
+                    }
+                    let mvt = if tile_comp == 2 {
+                        gunzip(slice)?
+                    } else {
+                        slice.to_vec()
+                    };
+                    decoded.push((z, tx, ty, mvt));
+                }
+                Ok::<Vec<(u8, u64, u64, Vec<u8>)>, String>(decoded)
+            }));
+        }
+
+        for t in chunk_tasks {
+            out.extend(t.await.map_err(|e| format!("join: {e}"))??);
+        }
     }
     Ok(out)
 }

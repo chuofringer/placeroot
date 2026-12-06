@@ -21,12 +21,14 @@ use tokio::runtime::Runtime;
 
 const SUFFIX_FETCH_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB: covers all Overture footers (520-1950 KiB) in 1 RTT
 const COALESCE_GAP_BYTES: u64 = 128 * 1024; // merge column chunks / row groups within 128 KiB
-const HEDGE_DELAY_MS: u64 = 2_000; // launch hedged retry if an S3 GET stalls > 2s
-const REQUEST_TIMEOUT_S: u64 = 20;
+const HEDGE_DELAY_MS: u64 = 450; // launch cross-connection hedged retry if an S3 GET stalls > 450ms
+const REQUEST_TIMEOUT_S: u64 = 5;
+const NUM_CLIENTS: usize = 4;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static REQ_SEQ: AtomicU64 = AtomicU64::new(0);
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
-static CLIENT: OnceLock<Client> = OnceLock::new();
+static CLIENTS: OnceLock<Vec<Client>> = OnceLock::new();
 
 pub(crate) fn runtime() -> &'static Runtime {
     RUNTIME.get_or_init(|| {
@@ -38,15 +40,25 @@ pub(crate) fn runtime() -> &'static Runtime {
     })
 }
 
-pub(crate) fn client() -> &'static Client {
-    CLIENT.get_or_init(|| {
-        Client::builder()
-            .timeout(Duration::from_secs(REQUEST_TIMEOUT_S))
-            .connect_timeout(Duration::from_secs(5))
-            .pool_max_idle_per_host(32)
-            .build()
-            .expect("failed to build reqwest client")
+fn client_pool() -> &'static [Client] {
+    CLIENTS.get_or_init(|| {
+        (0..NUM_CLIENTS)
+            .map(|_| {
+                Client::builder()
+                    .timeout(Duration::from_secs(REQUEST_TIMEOUT_S))
+                    .connect_timeout(Duration::from_secs(2))
+                    .tcp_nodelay(true)
+                    .pool_max_idle_per_host(16)
+                    .build()
+                    .expect("failed to build reqwest client")
+            })
+            .collect()
     })
+}
+
+pub(crate) fn client() -> &'static Client {
+    let idx = REQ_SEQ.fetch_add(1, Ordering::Relaxed) as usize % NUM_CLIENTS;
+    &client_pool()[idx]
 }
 
 fn s3_to_https(url: &str) -> Option<String> {
@@ -72,9 +84,10 @@ pub(crate) fn sha256_hex16(input: &str) -> String {
     out
 }
 
-/// Issue a single HTTP Range GET with a hedged retry if the primary stalls past HEDGE_DELAY_MS.
+/// Issue an HTTP Range GET with cross-connection hedged retry if the primary
+/// stalls past HEDGE_DELAY_MS (450ms), avoiding HTTP/2 TCP head-of-line stalls.
 pub(crate) async fn get_range_hedged(
-    client: &Client,
+    _client: &Client,
     url: &str,
     range_header: &str,
 ) -> Result<(Vec<u8>, Option<String>), String> {
@@ -105,19 +118,34 @@ pub(crate) async fn get_range_hedged(
         Ok((bytes.to_vec(), content_range))
     }
 
-    let primary = do_once(client, url, range_header);
+    let pool = client_pool();
+    let idx = REQ_SEQ.fetch_add(1, Ordering::Relaxed) as usize;
+    let c1 = &pool[idx % NUM_CLIENTS];
+    let c2 = &pool[(idx + 1) % NUM_CLIENTS];
+    let c3 = &pool[(idx + 2) % NUM_CLIENTS];
+
+    let primary = do_once(c1, url, range_header);
     tokio::pin!(primary);
 
-    tokio::select! {
+    let first_res = tokio::select! {
         res = &mut primary => res,
         _ = tokio::time::sleep(Duration::from_millis(HEDGE_DELAY_MS)) => {
-            let hedge = do_once(client, url, range_header);
+            let hedge = do_once(c2, url, range_header);
+            tokio::pin!(hedge);
             tokio::select! {
-                res = &mut primary => res,
-                res = hedge => res,
+                res = &mut primary => {
+                    if res.is_ok() { res } else { hedge.await }
+                }
+                res = &mut hedge => {
+                    if res.is_ok() { res } else { primary.await }
+                }
             }
         }
+    };
+    if first_res.is_ok() {
+        return first_res;
     }
+    do_once(c3, url, range_header).await
 }
 
 fn parse_total_from_content_range(cr: &str) -> Option<u64> {
