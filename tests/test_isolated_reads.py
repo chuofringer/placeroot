@@ -84,7 +84,7 @@ def test_slow_scan_does_not_hold_up_a_fast_query_timing(instance):
     thread, a near-instant query on another. The fast one must finish well
     before the slow one does; behind a shared lock it would finish last."""
     times = {}
-    slow_text = "SELECT sum(sin(i::DOUBLE)) FROM range(120000000) t(i)"
+    slow_text = "SELECT sum(sin(i::DOUBLE)) FROM range(400000000) t(i)"
 
     def slow():
         start = time.monotonic()

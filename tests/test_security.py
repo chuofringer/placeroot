@@ -68,7 +68,7 @@ def test_normal_query_bbox_still_uses_the_cache(cache_on, monkeypatch):
 
     con = duckdb.connect()  # plain connection: local fixture COPY needs no httpfs
     paths = cache.local_paths_for_query(
-        con, RELEASE, THEME, small_bbox, str(FIXTURE_PATH), lambda: con
+        con, RELEASE, THEME, small_bbox, str(FIXTURE_PATH), con.cursor
     )
     assert paths and all("tile_" in p for p in paths)
 

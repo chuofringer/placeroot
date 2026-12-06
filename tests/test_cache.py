@@ -395,21 +395,21 @@ def test_populate_then_hit_does_not_touch_upstream_again(con, cache_dir, sync_ca
     upstream.write_bytes(FIXTURE_PATH.read_bytes())
 
     bbox = (-74.0, 40.0, -73.0, 41.0)
-    paths = cache.local_paths_for_query(con, RELEASE, THEME, bbox, str(upstream), lambda: con)
+    paths = cache.local_paths_for_query(con, RELEASE, THEME, bbox, str(upstream), con.cursor)
     assert paths is not None and paths
 
     upstream.unlink()  # upstream is now gone
 
     # Same tiles, same bbox: must be served from the already-cached files,
     # not re-fetched (which would raise since upstream no longer exists).
-    paths_again = cache.local_paths_for_query(con, RELEASE, THEME, bbox, str(upstream), lambda: con)
+    paths_again = cache.local_paths_for_query(con, RELEASE, THEME, bbox, str(upstream), con.cursor)
     assert paths_again == paths
 
 
 def test_local_paths_for_query_returns_none_when_disabled(con, cache_dir, monkeypatch):
     monkeypatch.setenv("PLACEROOT_CACHE", "off")
     bbox = (-74.0, 40.0, -73.0, 41.0)
-    result = cache.local_paths_for_query(con, RELEASE, THEME, bbox, str(FIXTURE_PATH), lambda: con)
+    result = cache.local_paths_for_query(con, RELEASE, THEME, bbox, str(FIXTURE_PATH), con.cursor)
     assert result is None
 
 
@@ -580,7 +580,7 @@ def test_sync_multi_tile_query_does_not_evict_its_own_tiles(
     tiles = cache.tiles_for_bbox(*bbox)
     assert len(tiles) >= 3  # need a fan-out for the bug to bite
 
-    paths = cache.local_paths_for_query(con, RELEASE, THEME, bbox, str(FIXTURE_PATH), lambda: con)
+    paths = cache.local_paths_for_query(con, RELEASE, THEME, bbox, str(FIXTURE_PATH), con.cursor)
     assert paths is not None
     assert len(paths) == len(tiles)
     gone = [p for p in paths if not os.path.exists(p)]
@@ -612,7 +612,7 @@ def test_sync_loop_outlasting_claim_ttl_does_not_evict_its_own_tiles(
 
     monkeypatch.setattr(cache, "ensure_tile", slow_ensure_tile)
 
-    paths = cache.local_paths_for_query(con, RELEASE, THEME, bbox, str(FIXTURE_PATH), lambda: con)
+    paths = cache.local_paths_for_query(con, RELEASE, THEME, bbox, str(FIXTURE_PATH), con.cursor)
     assert paths is not None
     assert len(paths) == len(tiles)
     gone = [p for p in paths if not os.path.exists(p)]
@@ -640,7 +640,7 @@ def test_stale_tile_ignored_after_upstream_schema_changes(con, cache_dir, sync_c
     bbox = (-74.0, 40.0, -73.0, 41.0)  # covers the fixture's NYC-area cluster
 
     # Schema A: materialize against the full places fixture.
-    paths_a = cache.local_paths_for_query(con, RELEASE, THEME, bbox, str(FIXTURE_PATH), lambda: con)
+    paths_a = cache.local_paths_for_query(con, RELEASE, THEME, bbox, str(FIXTURE_PATH), con.cursor)
     assert paths_a
     fingerprint_a = cache.resolve_fingerprint(RELEASE, THEME, str(FIXTURE_PATH))
     for p in paths_a:
@@ -655,7 +655,7 @@ def test_stale_tile_ignored_after_upstream_schema_changes(con, cache_dir, sync_c
     fingerprint_b = cache.resolve_fingerprint(RELEASE, THEME, str(fixture_b))
     assert fingerprint_b != fingerprint_a  # different columns, different fingerprint
 
-    paths_b = cache.local_paths_for_query(con, RELEASE, THEME, bbox, str(fixture_b), lambda: con)
+    paths_b = cache.local_paths_for_query(con, RELEASE, THEME, bbox, str(fixture_b), con.cursor)
     assert paths_b
     # The new query materialized fresh tiles under schema B's fingerprint —
     # it did not (and could not have) read schema A's stale tile.
@@ -678,7 +678,7 @@ def test_cached_tile_paths_ignores_stale_fingerprint_dir(con, cache_dir, sync_ca
     stale one left over from an earlier schema.
     """
     bbox = (-74.0, 40.0, -73.0, 41.0)
-    cache.local_paths_for_query(con, RELEASE, THEME, bbox, str(FIXTURE_PATH), lambda: con)
+    cache.local_paths_for_query(con, RELEASE, THEME, bbox, str(FIXTURE_PATH), con.cursor)
     stale = cache.cached_tile_paths(RELEASE, THEME, str(FIXTURE_PATH))
     assert stale != []
 
@@ -700,7 +700,7 @@ def test_offline_fallback_serves_newest_existing_fingerprint_dir(
     """
     bbox = (-74.0, 40.0, -73.0, 41.0)
     populated = cache.local_paths_for_query(
-        con, RELEASE, THEME, bbox, str(FIXTURE_PATH), lambda: con
+        con, RELEASE, THEME, bbox, str(FIXTURE_PATH), con.cursor
     )
     assert populated
 
@@ -709,7 +709,7 @@ def test_offline_fallback_serves_newest_existing_fingerprint_dir(
     # reachability, not the configured source.
     monkeypatch.setattr(db, "probe_schema", lambda glob: None)
 
-    served = cache.local_paths_for_query(con, RELEASE, THEME, bbox, str(FIXTURE_PATH), lambda: con)
+    served = cache.local_paths_for_query(con, RELEASE, THEME, bbox, str(FIXTURE_PATH), con.cursor)
     assert served == populated  # same on-disk tiles, served without touching "upstream"
 
 
@@ -721,12 +721,12 @@ def test_offline_fallback_never_serves_another_sources_tiles(
     that would be exactly the stale-data hazard the source key exists to
     close, dressed up as resilience."""
     bbox = (-74.0, 40.0, -73.0, 41.0)
-    assert cache.local_paths_for_query(con, RELEASE, THEME, bbox, str(FIXTURE_PATH), lambda: con)
+    assert cache.local_paths_for_query(con, RELEASE, THEME, bbox, str(FIXTURE_PATH), con.cursor)
 
     monkeypatch.setattr(db, "probe_schema", lambda glob: None)
     assert (
         cache.local_paths_for_query(
-            con, RELEASE, THEME, bbox, "s3://some-other-mirror/*", lambda: con
+            con, RELEASE, THEME, bbox, "s3://some-other-mirror/*", con.cursor
         )
         is None
     )
@@ -752,12 +752,12 @@ def test_tile_key_includes_upstream_source(con, cache_dir, sync_cache, local_pro
     assert fp_a.endswith("-" + cache.source_key(str(source_a)))
     assert fp_b.endswith("-" + cache.source_key(str(source_b)))
 
-    paths_a = cache.local_paths_for_query(con, RELEASE, THEME, bbox, str(source_a), lambda: con)
+    paths_a = cache.local_paths_for_query(con, RELEASE, THEME, bbox, str(source_a), con.cursor)
     assert paths_a
     # Nothing is cached for source B yet: a query against it must not be
     # handed A's tiles, and must materialize its own.
     assert cache.cached_tile_paths(RELEASE, THEME, str(source_b)) == []
-    paths_b = cache.local_paths_for_query(con, RELEASE, THEME, bbox, str(source_b), lambda: con)
+    paths_b = cache.local_paths_for_query(con, RELEASE, THEME, bbox, str(source_b), con.cursor)
     assert paths_b
     assert set(paths_a).isdisjoint(paths_b)
     for p in paths_b:
@@ -775,7 +775,7 @@ def test_offline_fallback_with_no_existing_fingerprint_dir_returns_none(
     monkeypatch.setattr(db, "probe_schema", lambda glob: None)
     bbox = (-74.0, 40.0, -73.0, 41.0)
     result = cache.local_paths_for_query(
-        con, RELEASE, THEME, bbox, "s3://unreachable/*", lambda: con
+        con, RELEASE, THEME, bbox, "s3://unreachable/*", con.cursor
     )
     assert result is None
 
@@ -866,7 +866,7 @@ def test_resolved_tiles_survive_a_concurrent_eviction(con, cache_dir, sync_cache
     the first query's SELECT runs. The resolved tiles must still be there.
     """
     bbox = (-74.0, 40.0, -73.0, 41.0)
-    paths = cache.local_paths_for_query(con, RELEASE, THEME, bbox, str(FIXTURE_PATH), lambda: con)
+    paths = cache.local_paths_for_query(con, RELEASE, THEME, bbox, str(FIXTURE_PATH), con.cursor)
     assert paths
 
     # Cap of ~0 bytes: without the claim guard, eviction walks the whole
@@ -898,7 +898,7 @@ def test_claims_expire_so_tiles_do_not_pin_the_cache_forever(con, cache_dir, syn
     abandoned query would keep its tiles un-evictable for the process's life.
     """
     bbox = (-74.0, 40.0, -73.0, 41.0)
-    paths = cache.local_paths_for_query(con, RELEASE, THEME, bbox, str(FIXTURE_PATH), lambda: con)
+    paths = cache.local_paths_for_query(con, RELEASE, THEME, bbox, str(FIXTURE_PATH), con.cursor)
     assert paths
     now = time.monotonic()
     with cache._claims_lock:
@@ -944,7 +944,7 @@ def test_eviction_blocked_while_a_query_is_resolving_its_tiles(con, cache_dir, s
     correct by construction, not because this test can observe it.
     """
     bbox = (-74.0, 40.0, -73.0, 41.0)
-    assert cache.local_paths_for_query(con, RELEASE, THEME, bbox, str(FIXTURE_PATH), lambda: con)
+    assert cache.local_paths_for_query(con, RELEASE, THEME, bbox, str(FIXTURE_PATH), con.cursor)
     # Forget the populate step's claims: this test is about whether the
     # cache-HIT path protects what it resolves.
     with cache._claims_lock:
@@ -967,7 +967,7 @@ def test_eviction_blocked_while_a_query_is_resolving_its_tiles(con, cache_dir, s
     os.utime = utime_then_evict
     try:
         paths = cache.local_paths_for_query(
-            con, RELEASE, THEME, bbox, str(FIXTURE_PATH), lambda: con
+            con, RELEASE, THEME, bbox, str(FIXTURE_PATH), con.cursor
         )
     finally:
         os.utime = real_utime
