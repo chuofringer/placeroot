@@ -154,3 +154,41 @@ def build_graph(
     except Exception as e:  # noqa: BLE001 - strictly best-effort fast path
         logger.debug("pmtiles build_graph fallback: %s", e)
         return None
+
+
+def isochrone(
+    lat: float,
+    lon: float,
+    radius_m: float,
+    excluded_classes: list[str],
+    mode: str,
+    respects_oneway: bool,
+    bake_time: bool,
+    max_seconds: float,
+    dijkstra_speed: float,
+    max_tiles: int = 400,
+) -> tuple[int, list[tuple[float, float]]] | None:
+    """Compute isochrone reached (lat, lon) directly in Rust from transportation.pmtiles."""
+    target = _can_use_public_pmtiles("transportation", type_="segment")
+    if target is None:
+        return None
+    url, root_bytes = target
+    try:
+        return native.pmtiles_isochrone(
+            url,
+            root_bytes,
+            float(lat),
+            float(lon),
+            float(radius_m),
+            list(excluded_classes),
+            mode,
+            bool(respects_oneway),
+            bool(bake_time),
+            float(max_seconds),
+            float(dijkstra_speed),
+            str(cache.cache_dir()),
+            int(max_tiles),
+        )
+    except Exception as e:  # noqa: BLE001 - strictly best-effort fast path
+        logger.debug("pmtiles isochrone fallback: %s", e)
+        return None

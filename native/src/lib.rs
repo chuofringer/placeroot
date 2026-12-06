@@ -787,6 +787,44 @@ fn pmtiles_build_graph(
     .map_err(PyRuntimeError::new_err)
 }
 
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn pmtiles_isochrone(
+    py: Python<'_>,
+    url: String,
+    root_bytes: Vec<u8>,
+    lat: f64,
+    lon: f64,
+    radius_m: f64,
+    excluded_classes: Vec<String>,
+    mode: String,
+    respects_oneway: bool,
+    bake_time: bool,
+    max_seconds: f64,
+    dijkstra_speed: f64,
+    cache_dir: String,
+    max_tiles: usize,
+) -> PyResult<Option<(usize, Vec<(f64, f64)>)>> {
+    py.detach(|| {
+        pmtiles::isochrone_pmtiles(
+            url,
+            root_bytes,
+            lat,
+            lon,
+            radius_m,
+            excluded_classes,
+            mode,
+            respects_oneway,
+            bake_time,
+            max_seconds,
+            dijkstra_speed,
+            cache_dir,
+            max_tiles,
+        )
+    })
+    .map_err(PyRuntimeError::new_err)
+}
+
 #[pymodule]
 fn placeroot_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(build_graph_arrays, m)?)?;
@@ -794,6 +832,7 @@ fn placeroot_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(fetch_sparse_parquet_slices, m)?)?;
     m.add_function(wrap_pyfunction!(pmtiles_query, m)?)?;
     m.add_function(wrap_pyfunction!(pmtiles_build_graph, m)?)?;
+    m.add_function(wrap_pyfunction!(pmtiles_isochrone, m)?)?;
     m.add_class::<Csr>()?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())

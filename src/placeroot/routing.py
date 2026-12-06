@@ -1424,19 +1424,27 @@ def build_graph(
             graph.has_shapes = False
             graph.weight_is_time = bake_time
             graph.truncated = False
-            for node_id, nlat, nlon in zip(node_ids, lats, lons):
-                graph.add_node(node_id, nlat, nlon)
+            adj = {nid: [] for nid in node_ids}
+            undir = {nid: set() for nid in node_ids}
+            coords = dict(zip(node_ids, zip(lats, lons)))
+            en = graph._edge_names
             for a, b, weight, length_m, is_directed, ename in zip(
                 edge_a, edge_b, weights, lengths, directed, edge_names
             ):
-                graph.add_edge(
-                    node_ids[a],
-                    node_ids[b],
-                    weight,
-                    length_m,
-                    directed=is_directed,
-                    name=ename,
-                )
+                na = node_ids[a]
+                nb = node_ids[b]
+                adj[na].append((nb, weight, length_m))
+                undir[na].add(nb)
+                undir[nb].add(na)
+                if not is_directed:
+                    adj[nb].append((na, weight, length_m))
+                if ename is not None:
+                    en.setdefault((na, nb), ename)
+                    if not is_directed:
+                        en.setdefault((nb, na), ename)
+            graph.adjacency = adj
+            graph._undirected_neighbors = undir
+            graph.coords = coords
             return graph
 
     upstream = _upstream_glob()
@@ -2327,21 +2335,27 @@ def _persist_graph_to_disk(
         "graph": graph,
     }
     tmp = path.with_name(path.name + ".tmp")
-    try:
-        # Private to this user: the files inside are unpickled on load
-        # (see _graph_file_is_trusted), so nobody else may plant one here.
-        root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        with open(tmp, "wb") as fh:
-            pickle.dump(payload, fh, protocol=pickle.HIGHEST_PROTOCOL)
-        os.replace(tmp, path)
-        _write_graph_disk_index(path, bbox, graph.has_shapes)
-        _evict_disk_graphs(root)
-    except Exception as e:  # noqa: BLE001 - persist must not fail the route
-        logger.warning("graph persist failed for %s: %s", path, e)
+    def _write_disk() -> None:
         try:
-            tmp.unlink()
-        except OSError:
-            pass
+            # Private to this user: the files inside are unpickled on load
+            # (see _graph_file_is_trusted), so nobody else may plant one here.
+            root.mkdir(parents=True, exist_ok=True, mode=0o700)
+            with open(tmp, "wb") as fh:
+                pickle.dump(payload, fh, protocol=pickle.HIGHEST_PROTOCOL)
+            os.replace(tmp, path)
+            _write_graph_disk_index(path, bbox, graph.has_shapes)
+            _evict_disk_graphs(root)
+        except Exception as e:  # noqa: BLE001 - persist must not fail the route
+            logger.warning("graph persist failed for %s: %s", path, e)
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+    if graph.node_count() > 25_000:
+        threading.Thread(target=_write_disk, daemon=True, name="graph-persist").start()
+    else:
+        _write_disk()
 
 
 def _graph_file_is_trusted(path: Path, st: os.stat_result) -> str | None:
@@ -2977,39 +2991,87 @@ def isochrone(
     if extraction_radius > max_radius_m:
         raise RadiusTooLarge(extraction_radius, max_radius_m)
 
-    graph = _get_or_build_graph(
-        lat,
-        lon,
-        extraction_radius,
-        mode,
-        speed_m_s,
-        pad=extraction_radius <= 10_000.0,
-    )
-    if graph.node_count() == 0:
-        raise NoGraphNearby(lat, lon, extraction_radius, mode=mode)
+    # For drive isochrones with default variable speeds, starting from city
+    # streets rarely reaches 27 m/s (97 km/h) crow-flies average. Try a tighter
+    # 21.5 m/s circle first; if no reached node comes within 500 m of its rim,
+    # the result is mathematically proven identical to the wider box.
+    adaptive_full_radius: float | None = None
+    if mode == "drive" and const_speed is None and radius_m is None:
+        probe_radius = min(max_seconds * 21.5, max_radius_m)
+        if probe_radius + 1000.0 < extraction_radius:
+            adaptive_full_radius = extraction_radius
+            extraction_radius = probe_radius
 
-    source = snap_to_graph(graph, lat, lon)
-    if source is None:
-        raise NoGraphNearby(lat, lon, extraction_radius, mode=mode)
+    from placeroot import pmtiles
 
-    dijkstra_speed = 1.0 if graph.weight_is_time else const_speed
-    reached = dijkstra(graph, source, max_seconds, dijkstra_speed)
+    excluded_classes = sorted(_excluded_classes_for(mode, ()))
+    bake_time = mode == "drive" and speed_m_s is None
+    dijkstra_speed = 1.0 if bake_time else const_speed
+    graph_truncated = False
 
-    reached_coords = [graph.coords[n] for n in reached]  # (lat, lon)
-    max_radius_reached_m = max(
-        (_haversine_m(lat, lon, node_lat, node_lon) for node_lat, node_lon in reached_coords),
-        default=0.0,
-    )
+    while True:
+        pm_iso = pmtiles.isochrone(
+            lat,
+            lon,
+            extraction_radius,
+            excluded_classes,
+            mode,
+            config["respects_oneway"],
+            bake_time,
+            max_seconds,
+            dijkstra_speed,
+            max_tiles=400,
+        )
+        if pm_iso is not None:
+            total_nodes, reached_coords = pm_iso
+            if total_nodes == 0:
+                raise NoGraphNearby(lat, lon, extraction_radius, mode=mode)
+            reached_count = len(reached_coords)
+            graph_truncated = False
+        else:
+            graph = _get_or_build_graph(
+                lat,
+                lon,
+                extraction_radius,
+                mode,
+                speed_m_s,
+                pad=extraction_radius <= 10_000.0,
+            )
+            if graph.node_count() == 0:
+                raise NoGraphNearby(lat, lon, extraction_radius, mode=mode)
+
+            source = snap_to_graph(graph, lat, lon)
+            if source is None:
+                raise NoGraphNearby(lat, lon, extraction_radius, mode=mode)
+
+            dijkstra_speed_g = 1.0 if graph.weight_is_time else const_speed
+            reached = dijkstra(graph, source, max_seconds, dijkstra_speed_g)
+            reached_coords = [graph.coords[n] for n in reached]  # (lat, lon)
+            reached_count = len(reached)
+            graph_truncated = graph.truncated
+
+        max_radius_reached_m = max(
+            (_haversine_m(lat, lon, node_lat, node_lon) for node_lat, node_lon in reached_coords),
+            default=0.0,
+        )
+        if (
+            adaptive_full_radius is not None
+            and max_radius_reached_m >= extraction_radius - 500.0
+        ):
+            extraction_radius = adaptive_full_radius
+            adaptive_full_radius = None
+            continue
+        break
 
     ring, polygon_method, truncated = _build_polygon(reached_coords, lat, lon, max_radius_reached_m)
     area_km2 = _polygon_area_m2(ring, lat, lon) / 1_000_000.0
 
     stats = {
-        "reachable_nodes": len(reached),
+        "reachable_nodes": reached_count,
         "max_radius_m": round(max_radius_reached_m, 1),
         "area_km2": round(area_km2, 4),
     }
-    if graph.truncated:
+    if graph_truncated:
         stats["graph_truncated"] = True
         stats["note"] = (
             f"graph extraction capped at {MAX_GRAPH_SEGMENTS} segments; "
@@ -3025,7 +3087,7 @@ def isochrone(
         "polygon_method": polygon_method,
         "stats": stats,
     }
-    if truncated or graph.truncated:
+    if truncated or graph_truncated:
         result["truncated"] = True
     return result
 

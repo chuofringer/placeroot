@@ -1193,20 +1193,18 @@ fn decode_transport_tile(
                         continue;
                     }
                     let Some(cj) = conns_json else { continue };
-                    let Ok(cval) = serde_json::from_str::<serde_json::Value>(cj) else {
-                        continue;
-                    };
-                    let Some(carr) = cval.as_array() else {
-                        continue;
-                    };
-                    let cids: Vec<String> = carr
-                        .iter()
-                        .filter_map(|x| {
-                            x.get("connector_id")
-                                .and_then(|s| s.as_str())
-                                .map(|s| s.to_string())
-                        })
-                        .collect();
+                    let mut cids: Vec<String> = Vec::new();
+                    let needle = "\"connector_id\":\"";
+                    let mut rest = cj;
+                    while let Some(idx) = rest.find(needle) {
+                        let after = &rest[idx + needle.len()..];
+                        if let Some(end_q) = after.find('"') {
+                            cids.push(after[..end_q].to_string());
+                            rest = &after[end_q + 1..];
+                        } else {
+                            break;
+                        }
+                    }
                     if cids.len() < 2 {
                         continue;
                     }
@@ -1260,8 +1258,20 @@ async fn build_graph_pmtiles_async(
     let (x1f, y0f) = lonlat_to_tile_f(lon + dlon, lat + dlat, max_z);
     let (x0, x1) = (x0f.floor() as u64, x1f.floor() as u64);
     let (y0, y1) = (y0f.floor() as u64, y1f.floor() as u64);
-    let count = ((x1 - x0 + 1) * (y1 - y0 + 1)) as usize;
-    if count > max_tiles {
+    let mut tiles = Vec::new();
+    for x in x0..=x1 {
+        for y in y0..=y1 {
+            // Exact tile lon/lat bounds; skip corner tiles outside the query circle.
+            let (lon_w, lat_n) = tile_pixel_to_lonlat(max_z, x, y, 0.0, 0.0, 1.0);
+            let (lon_e, lat_s) = tile_pixel_to_lonlat(max_z, x, y, 1.0, 1.0, 1.0);
+            let clat = lat.clamp(lat_s, lat_n);
+            let clon = lon.clamp(lon_w, lon_e);
+            if haversine_m(lat, lon, clat, clon) <= radius_m {
+                tiles.push((max_z, x, y));
+            }
+        }
+    }
+    if tiles.len() > max_tiles {
         return Ok(None);
     }
 
@@ -1274,13 +1284,6 @@ async fn build_graph_pmtiles_async(
         root_raw.to_vec()
     };
     let root_entries = decode_dir(&root_dec)?;
-
-    let mut tiles = Vec::with_capacity(count);
-    for x in x0..=x1 {
-        for y in y0..=y1 {
-            tiles.push((max_z, x, y));
-        }
-    }
 
     let url_hash = sha256_hex16(&url);
     let pm_cache = cache_dir.join("pmtiles").join(&url_hash);
@@ -1457,4 +1460,156 @@ pub fn build_graph_pmtiles(
         PathBuf::from(cache_dir),
         max_tiles,
     ))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn isochrone_pmtiles(
+    url: String,
+    root_bytes: Vec<u8>,
+    lat: f64,
+    lon: f64,
+    radius_m: f64,
+    excluded_classes: Vec<String>,
+    mode: String,
+    respects_oneway: bool,
+    bake_time: bool,
+    max_seconds: f64,
+    dijkstra_speed: f64,
+    cache_dir: String,
+    max_tiles: usize,
+) -> Result<Option<(usize, Vec<(f64, f64)>)>, String> {
+    let Some((_node_ids, lats, lons, edge_a, edge_b, weights, _lengths, directed, _names)) =
+        runtime().block_on(build_graph_pmtiles_async(
+            url,
+            root_bytes,
+            lat,
+            lon,
+            radius_m,
+            excluded_classes,
+            mode,
+            respects_oneway,
+            bake_time,
+            PathBuf::from(cache_dir),
+            max_tiles,
+        ))?
+    else {
+        return Ok(None);
+    };
+
+    let n = lats.len();
+    if n == 0 {
+        return Ok(Some((0, Vec::new())));
+    }
+
+    // Build compact adjacency list and undirected neighbor list
+    let mut adj: Vec<Vec<(u32, f64)>> = vec![Vec::new(); n];
+    let mut undir: Vec<Vec<u32>> = vec![Vec::new(); n];
+    for i in 0..edge_a.len() {
+        let a = edge_a[i] as usize;
+        let b = edge_b[i] as usize;
+        let w = weights[i] / dijkstra_speed;
+        adj[a].push((b as u32, w));
+        undir[a].push(b as u32);
+        undir[b].push(a as u32);
+        if !directed[i] {
+            adj[b].push((a as u32, w));
+        }
+    }
+
+    // Snap to nearest node in a connected component of >= 20 nodes (fast bounded BFS)
+    let mut by_dist: Vec<(f64, usize)> = (0..n)
+        .map(|i| (haversine_m(lat, lon, lats[i], lons[i]), i))
+        .collect();
+    by_dist.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let min_comp = 20.min(n);
+    let mut source: Option<usize> = None;
+    let mut visited_stamp = vec![0u32; n];
+    let mut stamp = 0u32;
+    let mut queue: Vec<usize> = Vec::with_capacity(min_comp + 4);
+    for &(d, cand) in by_dist.iter().take(64) {
+        if d > 1500.0 && source.is_some() {
+            break;
+        }
+        stamp += 1;
+        queue.clear();
+        queue.push(cand);
+        visited_stamp[cand] = stamp;
+        let mut qi = 0;
+        while qi < queue.len() && queue.len() < min_comp {
+            let u = queue[qi];
+            qi += 1;
+            for &v in &undir[u] {
+                let vi = v as usize;
+                if visited_stamp[vi] != stamp {
+                    visited_stamp[vi] = stamp;
+                    queue.push(vi);
+                }
+            }
+        }
+        if queue.len() >= min_comp {
+            source = Some(cand);
+            break;
+        }
+    }
+    let src = source.unwrap_or(by_dist[0].1);
+
+    // Dijkstra from src up to max_seconds
+    use std::cmp::Ordering;
+    use std::collections::BinaryHeap;
+
+    #[derive(Copy, Clone)]
+    struct State {
+        cost: f64,
+        node: usize,
+    }
+    impl PartialEq for State {
+        fn eq(&self, other: &Self) -> bool {
+            self.cost == other.cost && self.node == other.node
+        }
+    }
+    impl Eq for State {}
+    impl Ord for State {
+        fn cmp(&self, other: &Self) -> Ordering {
+            other
+                .cost
+                .total_cmp(&self.cost)
+                .then_with(|| self.node.cmp(&other.node))
+        }
+    }
+    impl PartialOrd for State {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+
+    let mut dist = vec![f64::INFINITY; n];
+    let mut heap = BinaryHeap::new();
+    dist[src] = 0.0;
+    heap.push(State {
+        cost: 0.0,
+        node: src,
+    });
+
+    while let Some(State { cost, node }) = heap.pop() {
+        if cost > dist[node] || cost > max_seconds {
+            continue;
+        }
+        for &(nxt, w) in &adj[node] {
+            let ni = nxt as usize;
+            let nc = cost + w;
+            if nc <= max_seconds && nc < dist[ni] {
+                dist[ni] = nc;
+                heap.push(State { cost: nc, node: ni });
+            }
+        }
+    }
+
+    let mut reached_coords = Vec::new();
+    for i in 0..n {
+        if dist[i] <= max_seconds {
+            reached_coords.push((lats[i], lons[i]));
+        }
+    }
+    Ok(Some((n, reached_coords)))
 }

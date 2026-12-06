@@ -99,3 +99,38 @@ def pmtiles_build_graph(
         cache_dir,
         max_tiles,
     )
+
+
+def pmtiles_isochrone(
+    url: str,
+    root_bytes: bytes,
+    lat: float,
+    lon: float,
+    radius_m: float,
+    excluded_classes: list[str],
+    mode: str,
+    respects_oneway: bool,
+    bake_time: bool,
+    max_seconds: float,
+    dijkstra_speed: float,
+    cache_dir: str,
+    max_tiles: int = 400,
+) -> tuple[int, list[tuple[float, float]]] | None:
+    """Compute isochrone reached coordinates directly in Rust over transportation.pmtiles."""
+    if _impl is None or not hasattr(_impl, "pmtiles_isochrone"):
+        return None
+    return _impl.pmtiles_isochrone(
+        url,
+        root_bytes,
+        lat,
+        lon,
+        radius_m,
+        excluded_classes,
+        mode,
+        respects_oneway,
+        bake_time,
+        max_seconds,
+        dijkstra_speed,
+        cache_dir,
+        max_tiles,
+    )
