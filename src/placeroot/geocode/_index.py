@@ -249,7 +249,7 @@ def _materialize_divisions_pass(path: Path, glob: str, with_hierarchies: bool) -
         raise _pkg.overture.UpstreamUnavailable("divisions dataset missing 'names' column")
     population_expr = "population" if cols is None or "population" in cols else "NULL AS population"
     hierarchies_expr = (
-        "list_transform(hierarchies[1], x -> x.name) AS admin_chain"
+        "list_transform(hierarchies[1], lambda x: x.name) AS admin_chain"
         if with_hierarchies and (cols is None or "hierarchies" in cols)
         else "NULL::VARCHAR[] AS admin_chain"
     )

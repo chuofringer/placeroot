@@ -290,7 +290,7 @@ def _column_expr(column: str, missing: set[str]) -> str:
     if column in missing:
         return f"NULL AS {column}"
     if column == "address_levels":
-        return "list_transform(address_levels, x -> x.value) AS address_levels"
+        return "list_transform(address_levels, lambda x: x.value) AS address_levels"
     return column
 
 
