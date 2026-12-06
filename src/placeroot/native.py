@@ -61,12 +61,23 @@ def pmtiles_query(
     radius_m: float,
     point_in_poly_only: bool,
     cache_dir: str,
+    name_filters: list[str] | None = None,
+    cat_filters: list[str] | None = None,
 ) -> list[tuple] | None:
     """Query Overture PMTiles v3 over HTTP/2 using bundled root bytes."""
     if _impl is None or not hasattr(_impl, "pmtiles_query"):
         return None
     return _impl.pmtiles_query(
-        url, root_bytes, layers, lat, lon, radius_m, point_in_poly_only, cache_dir
+        url,
+        root_bytes,
+        layers,
+        lat,
+        lon,
+        radius_m,
+        point_in_poly_only,
+        cache_dir,
+        name_filters,
+        cat_filters,
     )
 
 
@@ -115,7 +126,7 @@ def pmtiles_isochrone(
     dijkstra_speed: float,
     cache_dir: str,
     max_tiles: int = 400,
-) -> tuple[int, list[tuple[float, float]]] | None:
+) -> tuple[int, int, float, list[tuple[float, float]]] | None:
     """Compute isochrone reached coordinates directly in Rust over transportation.pmtiles."""
     if _impl is None or not hasattr(_impl, "pmtiles_isochrone"):
         return None
@@ -130,6 +141,43 @@ def pmtiles_isochrone(
         respects_oneway,
         bake_time,
         max_seconds,
+        dijkstra_speed,
+        cache_dir,
+        max_tiles,
+    )
+
+
+def pmtiles_route(
+    url: str,
+    root_bytes: bytes,
+    from_lat: float,
+    from_lon: float,
+    to_lat: float,
+    to_lon: float,
+    radius_m: float,
+    excluded_classes: list[str],
+    mode: str,
+    respects_oneway: bool,
+    bake_time: bool,
+    dijkstra_speed: float,
+    cache_dir: str,
+    max_tiles: int = 400,
+) -> tuple[float, float] | None:
+    """Compute shortest-path (duration_s, distance_m) in Rust over transportation.pmtiles."""
+    if _impl is None or not hasattr(_impl, "pmtiles_route"):
+        return None
+    return _impl.pmtiles_route(
+        url,
+        root_bytes,
+        from_lat,
+        from_lon,
+        to_lat,
+        to_lon,
+        radius_m,
+        excluded_classes,
+        mode,
+        respects_oneway,
+        bake_time,
         dijkstra_speed,
         cache_dir,
         max_tiles,

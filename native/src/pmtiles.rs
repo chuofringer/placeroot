@@ -12,12 +12,13 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::Semaphore;
 
 const EARTH_RADIUS_M: f64 = 6_371_000.0;
 const MAX_TILES_PER_QUERY: usize = 25;
-const MAX_CONCURRENT_TILE_FETCHES: usize = 64;
+const MAX_TILES_FILTERED_QUERY: usize = 64;
+const MAX_CONCURRENT_TILE_FETCHES: usize = 24;
 
 static PM_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -345,6 +346,8 @@ fn decode_mvt_tile(
     q_lon: f64,
     radius_m: f64,
     point_in_poly_only: bool,
+    name_filters: Option<&[String]>,
+    cat_filters: Option<&[String]>,
     out: &mut Vec<DecodedFeature>,
 ) {
     let (qxf, qyf) = lonlat_to_tile_f(q_lon, q_lat, z);
@@ -579,6 +582,56 @@ fn decode_mvt_tile(
                     }
                 };
 
+                if name_filters.is_some() || cat_filters.is_some() {
+                    let mut name_str: Option<&str> = None;
+                    let mut names_json: Option<&str> = None;
+                    let mut basic_cat: Option<&str> = None;
+                    let mut tax_json: Option<&str> = None;
+                    for pair in tags.chunks_exact(2) {
+                        let Some(k) = keys.get(pair[0]).map(|s| s.as_str()) else {
+                            continue;
+                        };
+                        let Some(Some(PropVal::Str(v))) = vals.get(pair[1]) else {
+                            continue;
+                        };
+                        match k {
+                            "@name" => name_str = Some(v.as_str()),
+                            "names" => names_json = Some(v.as_str()),
+                            "basic_category" => basic_cat = Some(v.as_str()),
+                            "taxonomy" => tax_json = Some(v.as_str()),
+                            _ => {}
+                        }
+                    }
+                    if let Some(nfs) = name_filters {
+                        let candidate = name_str.or(names_json).unwrap_or("");
+                        if candidate.is_empty() {
+                            continue;
+                        }
+                        let cand_low = candidate.to_lowercase();
+                        let matched = nfs.iter().any(|nf| {
+                            if nf.contains('\t') {
+                                nf.split('\t').all(|tok| cand_low.contains(tok))
+                            } else {
+                                cand_low.contains(nf.as_str())
+                            }
+                        });
+                        if !matched {
+                            continue;
+                        }
+                    }
+                    if let Some(cfs) = cat_filters {
+                        let bc_low = basic_cat.map(|s| s.to_lowercase());
+                        let tx_low = tax_json.map(|s| s.to_lowercase());
+                        let matched = cfs.iter().any(|cf| {
+                            bc_low.as_deref().map_or(false, |b| b.contains(cf.as_str()))
+                                || tx_low.as_deref().map_or(false, |t| t.contains(cf.as_str()))
+                        });
+                        if !matched {
+                            continue;
+                        }
+                    }
+                }
+
                 let mut props = Vec::with_capacity(tags.len() / 2);
                 for pair in tags.chunks_exact(2) {
                     if let (Some(k), Some(Some(v))) = (keys.get(pair[0]), vals.get(pair[1])) {
@@ -602,18 +655,22 @@ fn decode_mvt_tile(
 
 type DirEntry = (u64, u64, u64, u64);
 
-async fn fetch_tiles_dedup_async(
+static LEAF_DIR_CACHE: OnceLock<Mutex<HashMap<(String, u64, u64), Arc<Vec<DirEntry>>>>> =
+    OnceLock::new();
+
+fn leaf_dir_cache() -> &'static Mutex<HashMap<(String, u64, u64), Arc<Vec<DirEntry>>>> {
+    LEAF_DIR_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+async fn resolve_tile_locs_async(
     url: &str,
     root_entries: &[DirEntry],
     leaf_off: u64,
-    tile_off: u64,
     internal_comp: u8,
-    tile_comp: u8,
     tiles: &[(u8, u64, u64)],
     pm_cache: &Path,
-) -> Result<Vec<(u8, u64, u64, Vec<u8>)>, String> {
-    // Pass 1: resolve all unique leaf directories in parallel (many adjacent tiles
-    // share the same 1-3 leaf directories).
+    sem: &Arc<Semaphore>,
+) -> Result<Vec<(u8, u64, u64, Option<(bool, u64, u64)>)>, String> {
     let mut tile_locs: Vec<(u8, u64, u64, Option<(bool, u64, u64)>)> = tiles
         .iter()
         .map(|&(z, tx, ty)| {
@@ -621,8 +678,6 @@ async fn fetch_tiles_dedup_async(
             (z, tx, ty, find_in_dir(root_entries, tid))
         })
         .collect();
-
-    let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_TILE_FETCHES));
 
     for _depth in 0..4 {
         let mut unique_leaves: HashSet<(u64, u64)> = HashSet::new();
@@ -634,23 +689,59 @@ async fn fetch_tiles_dedup_async(
         if unique_leaves.is_empty() {
             break;
         }
-        let mut leaf_tasks = Vec::with_capacity(unique_leaves.len());
-        for (loff, llen) in unique_leaves {
-            let u = url.to_string();
-            let leaf_path = pm_cache.join(format!("leaf_{loff}_{llen}.bin"));
-            let s = sem.clone();
-            leaf_tasks.push(tokio::spawn(async move {
-                let _permit = s.acquire().await.map_err(|e| e.to_string())?;
-                let raw = fetch_cached_range(&u, leaf_off + loff, llen, &leaf_path).await?;
-                let dec = if internal_comp == 2 { gunzip(&raw)? } else { raw };
-                let entries = decode_dir(&dec)?;
-                Ok::<((u64, u64), Vec<DirEntry>), String>(((loff, llen), entries))
-            }));
+        let mut leaf_map: HashMap<(u64, u64), Arc<Vec<DirEntry>>> = HashMap::new();
+        let mut to_fetch_leaves: Vec<(u64, u64)> = Vec::new();
+        {
+            let guard = leaf_dir_cache().lock().unwrap();
+            for (loff, llen) in unique_leaves {
+                if let Some(hit) = guard.get(&(url.to_string(), loff, llen)) {
+                    leaf_map.insert((loff, llen), hit.clone());
+                } else {
+                    to_fetch_leaves.push((loff, llen));
+                }
+            }
         }
-        let mut leaf_map: HashMap<(u64, u64), Vec<DirEntry>> = HashMap::new();
-        for t in leaf_tasks {
-            let (k, entries) = t.await.map_err(|e| format!("join: {e}"))??;
-            leaf_map.insert(k, entries);
+        if !to_fetch_leaves.is_empty() {
+            let mut leaf_tasks = Vec::with_capacity(to_fetch_leaves.len());
+            for (loff, llen) in to_fetch_leaves {
+                let u = url.to_string();
+                let leaf_path = pm_cache.join(format!("leaf_{loff}_{llen}.bin"));
+                let s = sem.clone();
+                leaf_tasks.push(tokio::spawn(async move {
+                    let _permit = s.acquire().await.map_err(|e| e.to_string())?;
+                    let raw = fetch_cached_range(&u, leaf_off + loff, llen, &leaf_path).await?;
+                    let dec = if internal_comp == 2 {
+                        match gunzip(&raw) {
+                            Ok(d) => d,
+                            Err(_) => {
+                                let _ = fs::remove_file(&leaf_path);
+                                let fresh =
+                                    fetch_cached_range(&u, leaf_off + loff, llen, &leaf_path)
+                                        .await?;
+                                gunzip(&fresh)?
+                            }
+                        }
+                    } else {
+                        raw
+                    };
+                    let entries = Arc::new(decode_dir(&dec)?);
+                    Ok::<((u64, u64), Arc<Vec<DirEntry>>), String>(((loff, llen), entries))
+                }));
+            }
+            let mut newly_loaded: Vec<((u64, u64), Arc<Vec<DirEntry>>)> =
+                Vec::with_capacity(leaf_tasks.len());
+            for t in leaf_tasks {
+                let item = t.await.map_err(|e| format!("join: {e}"))??;
+                leaf_map.insert(item.0, item.1.clone());
+                newly_loaded.push(item);
+            }
+            let mut guard = leaf_dir_cache().lock().unwrap();
+            if guard.len() + newly_loaded.len() > 2048 {
+                guard.clear();
+            }
+            for ((loff, llen), entries) in newly_loaded {
+                guard.insert((url.to_string(), loff, llen), entries);
+            }
         }
         for (z, tx, ty, loc) in &mut tile_locs {
             if let Some((true, loff, llen)) = *loc {
@@ -663,9 +754,48 @@ async fn fetch_tiles_dedup_async(
         }
     }
 
+    Ok(tile_locs)
+}
+
+async fn prefetch_leaves_async(
+    url: &str,
+    root_entries: &[DirEntry],
+    leaf_off: u64,
+    internal_comp: u8,
+    tiles: &[(u8, u64, u64)],
+    pm_cache: &Path,
+) -> Result<(), String> {
+    let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_TILE_FETCHES));
+    let _ = resolve_tile_locs_async(url, root_entries, leaf_off, internal_comp, tiles, pm_cache, &sem).await?;
+    Ok(())
+}
+
+async fn fetch_tiles_raw_async(
+    url: &str,
+    root_entries: &[DirEntry],
+    leaf_off: u64,
+    tile_off: u64,
+    internal_comp: u8,
+    tiles: &[(u8, u64, u64)],
+    pm_cache: &Path,
+) -> Result<Vec<(u8, u64, u64, Vec<u8>)>, String> {
+    let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_TILE_FETCHES));
+    // Pass 1: resolve all unique leaf directories in parallel (hits LEAF_DIR_CACHE
+    // in 0ms for Wave 1+ after Wave 0 prefetches the query circle's leaves).
+    let tile_locs = resolve_tile_locs_async(
+        url,
+        root_entries,
+        leaf_off,
+        internal_comp,
+        tiles,
+        pm_cache,
+        &sem,
+    )
+    .await?;
+
     // Pass 2: serve cached tiles from disk, and coalesce Hilbert-contiguous
-    // uncached tiles (gap <= 64 KiB, max chunk <= 2 MiB) into ~10x fewer HTTP
-    // Range GETs across the 4-connection hedged pool.
+    // uncached tiles (gap <= 48 KiB, max chunk <= 768 KiB) into ~8-12x fewer
+    // HTTP Range GETs across the 6-connection hedged pool.
     let mut out: Vec<(u8, u64, u64, Vec<u8>)> = Vec::with_capacity(tile_locs.len());
     // (abs_offset, length, z, tx, ty, cache_path)
     let mut missing: Vec<(u64, u64, u8, u64, u64, PathBuf)> = Vec::new();
@@ -673,11 +803,11 @@ async fn fetch_tiles_dedup_async(
         if let Some((false, toff, tlen)) = loc {
             let tile_path = pm_cache.join(format!("t_{z}_{tx}_{ty}.mvt"));
             if let Ok(raw) = fs::read(&tile_path) {
-                if !raw.is_empty() {
-                    let mvt = if tile_comp == 2 { gunzip(&raw)? } else { raw };
-                    out.push((z, tx, ty, mvt));
+                if raw.len() == tlen as usize && !raw.is_empty() {
+                    out.push((z, tx, ty, raw));
                     continue;
                 }
+                let _ = fs::remove_file(&tile_path);
             }
             missing.push((tile_off + toff, tlen, z, tx, ty, tile_path));
         }
@@ -685,8 +815,8 @@ async fn fetch_tiles_dedup_async(
 
     if !missing.is_empty() {
         missing.sort_by_key(|m| m.0);
-        const TILE_GAP_BYTES: u64 = 64 * 1024;
-        const MAX_CHUNK_BYTES: u64 = 2 * 1024 * 1024;
+        const TILE_GAP_BYTES: u64 = 48 * 1024;
+        const MAX_CHUNK_BYTES: u64 = 768 * 1024;
         let mut chunks: Vec<(u64, u64, Vec<(u64, u64, u8, u64, u64, PathBuf)>)> = Vec::new();
         for item in missing {
             let (off, len) = (item.0, item.1);
@@ -702,7 +832,6 @@ async fn fetch_tiles_dedup_async(
             chunks.push((off, end, vec![item]));
         }
 
-        let _ = fs::create_dir_all(pm_cache);
         let mut chunk_tasks = Vec::with_capacity(chunks.len());
         for (cstart, cend, items) in chunks {
             let u = url.to_string();
@@ -711,33 +840,96 @@ async fn fetch_tiles_dedup_async(
                 let _permit = s.acquire().await.map_err(|e| e.to_string())?;
                 let range_hdr = format!("bytes={cstart}-{}", cend - 1);
                 let (buf, _) = get_range_hedged(client(), &u, &range_hdr).await?;
-                let mut decoded = Vec::with_capacity(items.len());
+                let mut raw_tiles = Vec::with_capacity(items.len());
+                let mut to_write: Vec<(PathBuf, Vec<u8>)> = Vec::with_capacity(items.len());
                 for (off, len, z, tx, ty, tile_path) in items {
                     let rel = (off - cstart) as usize;
                     let slice = buf
                         .get(rel..rel + len as usize)
                         .ok_or_else(|| "coalesced PMTiles slice out of bounds".to_string())?;
-                    let seq = PM_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-                    let tmp = tile_path.with_extension(format!("tmp.{seq}"));
-                    if fs::write(&tmp, slice).is_ok() {
-                        let _ = fs::rename(&tmp, &tile_path);
-                    }
-                    let mvt = if tile_comp == 2 {
-                        gunzip(slice)?
-                    } else {
-                        slice.to_vec()
-                    };
-                    decoded.push((z, tx, ty, mvt));
+                    let v = slice.to_vec();
+                    to_write.push((tile_path, v.clone()));
+                    raw_tiles.push((z, tx, ty, v));
                 }
-                Ok::<Vec<(u8, u64, u64, Vec<u8>)>, String>(decoded)
+                Ok::<(Vec<(u8, u64, u64, Vec<u8>)>, Vec<(PathBuf, Vec<u8>)>), String>((
+                    raw_tiles, to_write,
+                ))
             }));
         }
 
+        let mut all_writes: Vec<(PathBuf, Vec<u8>)> = Vec::new();
         for t in chunk_tasks {
-            out.extend(t.await.map_err(|e| format!("join: {e}"))??);
+            let (raw_tiles, writes) = t.await.map_err(|e| format!("join: {e}"))??;
+            out.extend(raw_tiles);
+            all_writes.extend(writes);
+        }
+        if !all_writes.is_empty() {
+            let cache_dir_owned = pm_cache.to_path_buf();
+            std::thread::spawn(move || {
+                let _ = fs::create_dir_all(&cache_dir_owned);
+                for (tile_path, data) in all_writes {
+                    let seq = PM_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                    let tmp = tile_path.with_extension(format!("tmp.{seq}"));
+                    if fs::write(&tmp, &data).is_ok() {
+                        let _ = fs::rename(&tmp, &tile_path);
+                    }
+                }
+            });
         }
     }
     Ok(out)
+}
+
+async fn fetch_tiles_dedup_async(
+    url: &str,
+    root_entries: &[DirEntry],
+    leaf_off: u64,
+    tile_off: u64,
+    internal_comp: u8,
+    tile_comp: u8,
+    tiles: &[(u8, u64, u64)],
+    pm_cache: &Path,
+) -> Result<Vec<(u8, u64, u64, Vec<u8>)>, String> {
+    let raw_tiles = fetch_tiles_raw_async(
+        url,
+        root_entries,
+        leaf_off,
+        tile_off,
+        internal_comp,
+        tiles,
+        pm_cache,
+    )
+    .await?;
+    if tile_comp != 2 {
+        return Ok(raw_tiles);
+    }
+    if raw_tiles.len() >= 8 {
+        let n_threads = std::thread::available_parallelism()
+            .map(|n| n.get().min(8))
+            .unwrap_or(4);
+        let chunk_sz = (raw_tiles.len() + n_threads - 1) / n_threads;
+        std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for chunk in raw_tiles.chunks(chunk_sz) {
+                handles.push(s.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|(z, tx, ty, raw)| Ok((*z, *tx, *ty, gunzip(raw)?)))
+                        .collect::<Result<Vec<_>, String>>()
+                }));
+            }
+            let mut out = Vec::with_capacity(raw_tiles.len());
+            for h in handles {
+                out.extend(h.join().unwrap()?);
+            }
+            Ok(out)
+        })
+    } else {
+        raw_tiles
+            .into_iter()
+            .map(|(z, tx, ty, raw)| Ok((z, tx, ty, gunzip(&raw)?)))
+            .collect()
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -750,6 +942,8 @@ async fn query_pmtiles_async(
     radius_m: f64,
     point_in_poly_only: bool,
     cache_dir: PathBuf,
+    name_filters: Option<Vec<String>>,
+    cat_filters: Option<Vec<String>>,
 ) -> Result<Option<Vec<DecodedFeature>>, String> {
     if root_bytes.len() < 127 || &root_bytes[..7] != b"PMTiles" {
         return Err("invalid pmroot bytes".to_string());
@@ -773,7 +967,14 @@ async fn query_pmtiles_async(
     };
     let root_entries = decode_dir(&root_dec)?;
 
-    // Determine all (z, x, y) tiles covering (lat, lon, radius_m)
+    let has_filter = name_filters.is_some() || cat_filters.is_some();
+    let max_tiles = if has_filter {
+        MAX_TILES_FILTERED_QUERY
+    } else {
+        MAX_TILES_PER_QUERY
+    };
+
+    // Determine all (z, x, y) tiles intersecting the query circle
     let tiles: Vec<(u8, u64, u64)> = if point_in_poly_only || radius_m <= 0.0 {
         let (xf, yf) = lonlat_to_tile_f(lon, lat, max_z);
         vec![(max_z, xf.floor() as u64, yf.floor() as u64)]
@@ -787,15 +988,20 @@ async fn query_pmtiles_async(
         let (x1f, y0f) = lonlat_to_tile_f(lon + dlon, lat + dlat, max_z);
         let (x0, x1) = (x0f.floor() as u64, x1f.floor() as u64);
         let (y0, y1) = (y0f.floor() as u64, y1f.floor() as u64);
-        let count = ((x1 - x0 + 1) * (y1 - y0 + 1)) as usize;
-        if count > MAX_TILES_PER_QUERY {
-            return Ok(None);
-        }
-        let mut t = Vec::with_capacity(count);
+        let mut t = Vec::new();
         for x in x0..=x1 {
             for y in y0..=y1 {
-                t.push((max_z, x, y));
+                let (lon_w, lat_n) = tile_pixel_to_lonlat(max_z, x, y, 0.0, 0.0, 1.0);
+                let (lon_e, lat_s) = tile_pixel_to_lonlat(max_z, x, y, 1.0, 1.0, 1.0);
+                let clat = lat.clamp(lat_s, lat_n);
+                let clon = lon.clamp(lon_w, lon_e);
+                if haversine_m(lat, lon, clat, clon) <= radius_m {
+                    t.push((max_z, x, y));
+                }
             }
+        }
+        if t.len() > max_tiles {
+            return Ok(None);
         }
         t
     };
@@ -815,20 +1021,61 @@ async fn query_pmtiles_async(
     )
     .await?;
 
+    let nf_ref = name_filters.as_deref();
+    let cf_ref = cat_filters.as_deref();
     let mut raw_out: Vec<DecodedFeature> = Vec::new();
-    for (z, tx, ty, mvt) in fetched_tiles {
-        decode_mvt_tile(
-            &mvt,
-            z,
-            tx,
-            ty,
-            &layers,
-            lat,
-            lon,
-            radius_m,
-            point_in_poly_only,
-            &mut raw_out,
-        );
+    if fetched_tiles.len() >= 6 {
+        let n_threads = std::thread::available_parallelism()
+            .map(|n| n.get().min(8))
+            .unwrap_or(4);
+        let chunk_sz = (fetched_tiles.len() + n_threads - 1) / n_threads;
+        let parts: Vec<Vec<DecodedFeature>> = std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for chunk in fetched_tiles.chunks(chunk_sz) {
+                let layers_ref = &layers;
+                handles.push(s.spawn(move || {
+                    let mut local = Vec::new();
+                    for (z, tx, ty, mvt) in chunk {
+                        decode_mvt_tile(
+                            mvt,
+                            *z,
+                            *tx,
+                            *ty,
+                            layers_ref,
+                            lat,
+                            lon,
+                            radius_m,
+                            point_in_poly_only,
+                            nf_ref,
+                            cf_ref,
+                            &mut local,
+                        );
+                    }
+                    local
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for p in parts {
+            raw_out.extend(p);
+        }
+    } else {
+        for (z, tx, ty, mvt) in fetched_tiles {
+            decode_mvt_tile(
+                &mvt,
+                z,
+                tx,
+                ty,
+                &layers,
+                lat,
+                lon,
+                radius_m,
+                point_in_poly_only,
+                nf_ref,
+                cf_ref,
+                &mut raw_out,
+            );
+        }
     }
 
     // Deduplicate across tile seams by (layer, id) keeping closest instance
@@ -869,6 +1116,8 @@ pub fn query_pmtiles(
     radius_m: f64,
     point_in_poly_only: bool,
     cache_dir: String,
+    name_filters: Option<Vec<String>>,
+    cat_filters: Option<Vec<String>>,
 ) -> Result<Option<Vec<DecodedFeature>>, String> {
     runtime().block_on(query_pmtiles_async(
         url,
@@ -879,6 +1128,8 @@ pub fn query_pmtiles(
         radius_m,
         point_in_poly_only,
         PathBuf::from(cache_dir),
+        name_filters,
+        cat_filters,
     ))
 }
 
@@ -944,6 +1195,18 @@ fn parse_speed_limit_m_s(raw: &str) -> Option<f64> {
 fn parse_oneway_allowed(raw: &str, mode: &str) -> (bool, bool) {
     if mode == "walk" {
         return (true, true);
+    }
+    if !raw.contains("\"denied\"") {
+        return (true, true);
+    }
+    if raw == "[{\"access_type\":\"denied\",\"when\":{\"heading\":\"backward\"}}]" {
+        return (true, false);
+    }
+    if raw == "[{\"access_type\":\"denied\",\"when\":{\"heading\":\"forward\"}}]" {
+        return (false, true);
+    }
+    if raw == "[{\"access_type\":\"denied\"}]" {
+        return (false, false);
     }
     let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
         return (true, true);
@@ -1577,8 +1840,500 @@ pub fn build_graph_pmtiles(
     ))
 }
 
+#[inline]
+fn fnv1a_u64(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in s.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// Fast, zero-serde_json parser for Overture `speed_limits` JSON string.
+/// Handles any key order inside `{"max_speed":{"unit":"mph","value":25}}`.
+fn parse_speed_limit_fast(raw: &str) -> Option<f64> {
+    let mut best: Option<f64> = None;
+    let mut rest = raw;
+    while let Some(idx) = rest.find("\"max_speed\":") {
+        let after = &rest[idx + 12..];
+        let Some(open) = after.find('{') else {
+            break;
+        };
+        let inside = &after[open + 1..];
+        let Some(close) = inside.find('}') else {
+            break;
+        };
+        let obj = &inside[..close];
+        if let Some(vi) = obj.find("\"value\":") {
+            let vs = obj[vi + 8..].trim_start();
+            let end_num = vs
+                .find(|c: char| !matches!(c, '0'..='9' | '.' | '-'))
+                .unwrap_or(vs.len());
+            if let Ok(v) = vs[..end_num].parse::<f64>() {
+                let m_s = if obj.contains("\"mph\"") {
+                    v * 0.44704
+                } else if obj.contains("\"m/s\"") {
+                    v
+                } else {
+                    v / 3.6
+                };
+                if m_s > 0.0 && best.map_or(true, |b| m_s < b) {
+                    best = Some(m_s);
+                }
+            }
+        }
+        rest = &inside[close + 1..];
+    }
+    best
+}
+
+#[derive(Default)]
+struct IdentityHasher(u64);
+
+impl std::hash::Hasher for IdentityHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, _bytes: &[u8]) {}
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = i;
+    }
+}
+
+type FastU64BuildHasher = std::hash::BuildHasherDefault<IdentityHasher>;
+type FastU64Map<V> = HashMap<u64, V, FastU64BuildHasher>;
+type FastU64Set = HashSet<u64, FastU64BuildHasher>;
+
+struct FastSeg {
+    seg_key: u64,
+    cid_start: u32,
+    cid_len: u16,
+    speed_m_s: f64,
+    fwd: bool,
+    bwd: bool,
+}
+
+struct CachedTransportTile {
+    connectors: Vec<(u64, f64, f64)>,
+    seg_cids: Vec<u64>,
+    segments: Vec<FastSeg>,
+    has_highway: bool,
+}
+
+static TRANSPORT_TILE_CACHE: OnceLock<Mutex<HashMap<(String, u8, u64, u64), Arc<CachedTransportTile>>>> =
+    OnceLock::new();
+
+fn transport_tile_cache() -> &'static Mutex<HashMap<(String, u8, u64, u64), Arc<CachedTransportTile>>> {
+    TRANSPORT_TILE_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Zero-copy `&str` MVT decoder for transportation tiles (zero String allocations
+/// for MVT keys/values/connector IDs, zero per-point or per-segment heap allocations).
+fn decode_transport_tile_fast(
+    mvt: &[u8],
+    z: u8,
+    tx: u64,
+    ty: u64,
+    excluded: &HashSet<String>,
+    mode: &str,
+    respects_oneway: bool,
+    bake_time: bool,
+) -> CachedTransportTile {
+    let mut connectors: Vec<(u64, f64, f64)> = Vec::new();
+    let mut seg_cids: Vec<u64> = Vec::new();
+    let mut segments: Vec<FastSeg> = Vec::new();
+    let mut has_highway = false;
+
+    let mut pos = 0;
+    while pos < mvt.len() {
+        let Some(tag) = read_varint(mvt, &mut pos) else {
+            break;
+        };
+        let field = tag >> 3;
+        let wt = tag & 7;
+        if field == 3 && wt == 2 {
+            let Some(len) = read_varint(mvt, &mut pos) else {
+                break;
+            };
+            let end = (pos + len as usize).min(mvt.len());
+            let layer_bytes = &mvt[pos..end];
+            pos = end;
+
+            let mut lp = 0;
+            let mut layer_name: &str = "";
+            let mut extent: f64 = 4096.0;
+            let mut keys: Vec<&str> = Vec::new();
+            let mut vals: Vec<Option<&str>> = Vec::new();
+            let mut raw_features: Vec<&[u8]> = Vec::new();
+
+            while lp < layer_bytes.len() {
+                let Some(lt) = read_varint(layer_bytes, &mut lp) else {
+                    break;
+                };
+                let lf = lt >> 3;
+                let lwt = lt & 7;
+                match (lf, lwt) {
+                    (1, 2) => {
+                        let Some(n) = read_varint(layer_bytes, &mut lp) else {
+                            break;
+                        };
+                        let e = (lp + n as usize).min(layer_bytes.len());
+                        layer_name = std::str::from_utf8(&layer_bytes[lp..e]).unwrap_or("");
+                        lp = e;
+                    }
+                    (2, 2) => {
+                        let Some(n) = read_varint(layer_bytes, &mut lp) else {
+                            break;
+                        };
+                        let e = (lp + n as usize).min(layer_bytes.len());
+                        raw_features.push(&layer_bytes[lp..e]);
+                        lp = e;
+                    }
+                    (3, 2) => {
+                        let Some(n) = read_varint(layer_bytes, &mut lp) else {
+                            break;
+                        };
+                        let e = (lp + n as usize).min(layer_bytes.len());
+                        keys.push(std::str::from_utf8(&layer_bytes[lp..e]).unwrap_or(""));
+                        lp = e;
+                    }
+                    (4, 2) => {
+                        let Some(n) = read_varint(layer_bytes, &mut lp) else {
+                            break;
+                        };
+                        let e = (lp + n as usize).min(layer_bytes.len());
+                        let vb = &layer_bytes[lp..e];
+                        let mut vp = 0;
+                        let mut sval: Option<&str> = None;
+                        while vp < vb.len() {
+                            let Some(vt) = read_varint(vb, &mut vp) else {
+                                break;
+                            };
+                            if (vt >> 3) == 1 && (vt & 7) == 2 {
+                                if let Some(sn) = read_varint(vb, &mut vp) {
+                                    let se = (vp + sn as usize).min(vb.len());
+                                    sval = std::str::from_utf8(&vb[vp..se]).ok();
+                                    break;
+                                }
+                            } else if skip_pb_field(vb, &mut vp, vt & 7).is_none() {
+                                break;
+                            }
+                        }
+                        vals.push(sval);
+                        lp = e;
+                    }
+                    (5, 0) => {
+                        if let Some(v) = read_varint(layer_bytes, &mut lp) {
+                            extent = v as f64;
+                        }
+                    }
+                    _ => {
+                        if skip_pb_field(layer_bytes, &mut lp, lwt).is_none() {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            let is_conn = layer_name == "connector";
+            let is_seg = layer_name == "segment";
+            if !is_conn && !is_seg {
+                continue;
+            }
+            if is_conn {
+                connectors.reserve(raw_features.len());
+            } else {
+                segments.reserve(raw_features.len());
+                seg_cids.reserve(raw_features.len() * 3);
+            }
+
+            // Pre-resolve the integer key indices once per layer (O(1) tag matching!)
+            let k_id = keys.iter().position(|&k| k == "id");
+            let k_subtype = keys.iter().position(|&k| k == "subtype");
+            let k_class = keys.iter().position(|&k| k == "class");
+            let k_conns = keys.iter().position(|&k| k == "connectors");
+            let k_access = keys.iter().position(|&k| k == "access_restrictions");
+            let k_speed = keys.iter().position(|&k| k == "speed_limits");
+
+            let mut tags: Vec<usize> = Vec::with_capacity(24);
+            let mut geom_cmds: Vec<u32> = Vec::with_capacity(8);
+
+            for feat in raw_features {
+                tags.clear();
+                geom_cmds.clear();
+                let mut fp = 0;
+                while fp < feat.len() {
+                    let Some(ft) = read_varint(feat, &mut fp) else {
+                        break;
+                    };
+                    let ff = ft >> 3;
+                    let fwt = ft & 7;
+                    match (ff, fwt) {
+                        (2, 2) => {
+                            let Some(n) = read_varint(feat, &mut fp) else {
+                                break;
+                            };
+                            let e = (fp + n as usize).min(feat.len());
+                            let mut tp = fp;
+                            while tp < e {
+                                if let Some(v) = read_varint(feat, &mut tp) {
+                                    tags.push(v as usize);
+                                } else {
+                                    break;
+                                }
+                            }
+                            fp = e;
+                        }
+                        (4, 2) if is_conn => {
+                            let Some(n) = read_varint(feat, &mut fp) else {
+                                break;
+                            };
+                            let e = (fp + n as usize).min(feat.len());
+                            let mut gp = fp;
+                            while gp < e {
+                                if let Some(v) = read_varint(feat, &mut gp) {
+                                    geom_cmds.push(v as u32);
+                                } else {
+                                    break;
+                                }
+                            }
+                            fp = e;
+                        }
+                        _ => {
+                            if skip_pb_field(feat, &mut fp, fwt).is_none() {
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if is_conn {
+                    let Some(ki) = k_id else { continue };
+                    for pair in tags.chunks_exact(2) {
+                        if pair[0] == ki {
+                            if let Some(Some(cid)) = vals.get(pair[1]) {
+                                // Zero-allocation MVT Point decode: MoveTo(1) + dx + dy
+                                if geom_cmds.len() >= 3 && (geom_cmds[0] & 7) == 1 {
+                                    let px = zigzag(geom_cmds[1] as u64) as f64;
+                                    let py = zigzag(geom_cmds[2] as u64) as f64;
+                                    let (lon, lat) =
+                                        tile_pixel_to_lonlat(z, tx, ty, px, py, extent);
+                                    connectors.push((fnv1a_u64(cid), lat, lon));
+                                }
+                            }
+                            break;
+                        }
+                    }
+                } else {
+                    let mut seg_id: Option<&str> = None;
+                    let mut subtype: Option<&str> = None;
+                    let mut cls: Option<&str> = None;
+                    let mut conns_json: Option<&str> = None;
+                    let mut access_json: Option<&str> = None;
+                    let mut speed_json: Option<&str> = None;
+                    for pair in tags.chunks_exact(2) {
+                        let ki = pair[0];
+                        let Some(Some(v)) = vals.get(pair[1]) else {
+                            continue;
+                        };
+                        if Some(ki) == k_id {
+                            seg_id = Some(v);
+                        } else if Some(ki) == k_subtype {
+                            subtype = Some(v);
+                        } else if Some(ki) == k_class {
+                            cls = Some(v);
+                        } else if Some(ki) == k_conns {
+                            conns_json = Some(v);
+                        } else if Some(ki) == k_access {
+                            access_json = Some(v);
+                        } else if Some(ki) == k_speed {
+                            speed_json = Some(v);
+                        }
+                    }
+                    if subtype != Some("road") {
+                        continue;
+                    }
+                    if let Some(c) = cls {
+                        if excluded.contains(c) {
+                            continue;
+                        }
+                        if matches!(c, "motorway" | "motorway_link" | "trunk" | "trunk_link") {
+                            has_highway = true;
+                        }
+                    }
+                    let Some(sid) = seg_id else { continue };
+                    let Some(cj) = conns_json else { continue };
+                    let (fwd, bwd) = if respects_oneway {
+                        access_json.map_or((true, true), |aj| parse_oneway_allowed(aj, mode))
+                    } else {
+                        (true, true)
+                    };
+                    if !fwd && !bwd {
+                        continue;
+                    }
+                    let speed_m_s = if bake_time {
+                        speed_json
+                            .and_then(parse_speed_limit_fast)
+                            .unwrap_or_else(|| drive_class_speed_m_s(cls))
+                    } else {
+                        1.0
+                    };
+                    let cid_start = seg_cids.len();
+                    let needle = "\"connector_id\":\"";
+                    let mut rest = cj;
+                    while let Some(idx) = rest.find(needle) {
+                        let after = &rest[idx + needle.len()..];
+                        if let Some(end_q) = after.find('"') {
+                            seg_cids.push(fnv1a_u64(&after[..end_q]));
+                            rest = &after[end_q + 1..];
+                        } else {
+                            break;
+                        }
+                    }
+                    let cid_len = seg_cids.len() - cid_start;
+                    if cid_len < 2 {
+                        seg_cids.truncate(cid_start);
+                        continue;
+                    }
+                    segments.push(FastSeg {
+                        seg_key: fnv1a_u64(sid),
+                        cid_start: cid_start as u32,
+                        cid_len: cid_len as u16,
+                        speed_m_s,
+                        fwd,
+                        bwd,
+                    });
+                }
+            }
+        } else if skip_pb_field(mvt, &mut pos, wt).is_none() {
+            break;
+        }
+    }
+
+    CachedTransportTile {
+        connectors,
+        seg_cids,
+        segments,
+        has_highway,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-pub fn isochrone_pmtiles(
+async fn fetch_cached_transport_tiles_async(
+    url: &str,
+    cache_key: &str,
+    root_entries: &[DirEntry],
+    leaf_off: u64,
+    tile_off: u64,
+    internal_comp: u8,
+    tile_comp: u8,
+    tiles: &[(u8, u64, u64)],
+    pm_cache: &Path,
+    excluded: &HashSet<String>,
+    mode: &str,
+    respects_oneway: bool,
+    bake_time: bool,
+) -> Result<Vec<((u64, u64), Arc<CachedTransportTile>)>, String> {
+    let mut out: Vec<((u64, u64), Arc<CachedTransportTile>)> = Vec::with_capacity(tiles.len());
+    let mut to_fetch: Vec<(u8, u64, u64)> = Vec::new();
+    {
+        let guard = transport_tile_cache().lock().unwrap();
+        for &(z, tx, ty) in tiles {
+            if let Some(hit) = guard.get(&(cache_key.to_string(), z, tx, ty)) {
+                out.push(((tx, ty), hit.clone()));
+            } else {
+                to_fetch.push((z, tx, ty));
+            }
+        }
+    }
+    if to_fetch.is_empty() {
+        return Ok(out);
+    }
+
+    let fetched = fetch_tiles_raw_async(
+        url,
+        root_entries,
+        leaf_off,
+        tile_off,
+        internal_comp,
+        &to_fetch,
+        pm_cache,
+    )
+    .await?;
+
+    let decode_one = |z: u8, tx: u64, ty: u64, raw: &[u8]| -> Result<((u8, u64, u64), Arc<CachedTransportTile>), String> {
+        let mvt_owned;
+        let mvt: &[u8] = if tile_comp == 2 {
+            mvt_owned = gunzip(raw)?;
+            &mvt_owned
+        } else {
+            raw
+        };
+        Ok((
+            (z, tx, ty),
+            Arc::new(decode_transport_tile_fast(
+                mvt,
+                z,
+                tx,
+                ty,
+                excluded,
+                mode,
+                respects_oneway,
+                bake_time,
+            )),
+        ))
+    };
+
+    let decoded: Vec<((u8, u64, u64), Arc<CachedTransportTile>)> = if fetched.len() >= 6 {
+        let n_threads = std::thread::available_parallelism()
+            .map(|n| n.get().min(8))
+            .unwrap_or(4);
+        let chunk_sz = (fetched.len() + n_threads - 1) / n_threads;
+        std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for chunk in fetched.chunks(chunk_sz) {
+                let d_ref = &decode_one;
+                handles.push(s.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|(z, tx, ty, raw)| d_ref(*z, *tx, *ty, raw))
+                        .collect::<Result<Vec<_>, String>>()
+                }));
+            }
+            let mut merged = Vec::with_capacity(fetched.len());
+            for h in handles {
+                merged.extend(h.join().unwrap()?);
+            }
+            Ok::<Vec<_>, String>(merged)
+        })?
+    } else {
+        fetched
+            .iter()
+            .map(|(z, tx, ty, raw)| decode_one(*z, *tx, *ty, raw))
+            .collect::<Result<Vec<_>, String>>()?
+    };
+
+    {
+        let mut guard = transport_tile_cache().lock().unwrap();
+        if guard.len() + decoded.len() > 2000 {
+            guard.clear();
+        }
+        for ((z, tx, ty), tile) in &decoded {
+            guard.insert((cache_key.to_string(), *z, *tx, *ty), tile.clone());
+        }
+    }
+    for ((_, tx, ty), tile) in decoded {
+        out.push(((tx, ty), tile));
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn isochrone_pmtiles_async(
     url: String,
     root_bytes: Vec<u8>,
     lat: f64,
@@ -1590,86 +2345,90 @@ pub fn isochrone_pmtiles(
     bake_time: bool,
     max_seconds: f64,
     dijkstra_speed: f64,
-    cache_dir: String,
+    cache_dir: PathBuf,
     max_tiles: usize,
-) -> Result<Option<(usize, Vec<(f64, f64)>)>, String> {
-    let Some((_node_ids, lats, lons, edge_a, edge_b, weights, _lengths, directed, _names)) =
-        runtime().block_on(build_graph_pmtiles_async(
-            url,
-            root_bytes,
-            lat,
-            lon,
-            radius_m,
-            excluded_classes,
-            mode,
-            respects_oneway,
-            bake_time,
-            PathBuf::from(cache_dir),
-            max_tiles,
-        ))?
-    else {
+) -> Result<Option<(usize, usize, f64, Vec<(f64, f64)>)>, String> {
+    if root_bytes.len() < 127 || &root_bytes[..7] != b"PMTiles" {
+        return Err("invalid pmroot bytes".to_string());
+    }
+    let u64_at = |o: usize| u64::from_le_bytes(root_bytes[o..o + 8].try_into().unwrap());
+    let root_off = u64_at(8) as usize;
+    let root_len = u64_at(16) as usize;
+    let leaf_off = u64_at(40);
+    let tile_off = u64_at(56);
+    let internal_comp = root_bytes[97];
+    let tile_comp = root_bytes[98];
+    let max_z = root_bytes[101];
+
+    let dlat_all = radius_m / 111_320.0;
+    let dlon = radius_m / (111_320.0 * lat.to_radians().cos().abs().max(1e-6));
+    if lon - dlon < -180.0 || lon + dlon > 180.0 {
         return Ok(None);
+    }
+
+    let root_raw = root_bytes
+        .get(root_off..root_off + root_len)
+        .ok_or("root dir out of bounds")?;
+    let root_dec = if internal_comp == 2 {
+        gunzip(root_raw)?
+    } else {
+        root_raw.to_vec()
     };
+    let root_entries = decode_dir(&root_dec)?;
 
-    let n = lats.len();
-    if n == 0 {
-        return Ok(Some((0, Vec::new())));
-    }
+    let url_hash = sha256_hex16(&url);
+    let mut excl_sorted = excluded_classes.clone();
+    excl_sorted.sort();
+    let cache_key = format!("{url_hash}_{mode}_{bake_time}_{}", excl_sorted.join(","));
+    let pm_cache = cache_dir.join("pmtiles").join(&url_hash);
+    let excluded: HashSet<String> = excluded_classes.into_iter().collect();
 
-    // Build compact adjacency list and undirected neighbor list
-    let mut adj: Vec<Vec<(u32, f64)>> = vec![Vec::new(); n];
-    let mut undir: Vec<Vec<u32>> = vec![Vec::new(); n];
-    for i in 0..edge_a.len() {
-        let a = edge_a[i] as usize;
-        let b = edge_b[i] as usize;
-        let w = weights[i] / dijkstra_speed;
-        adj[a].push((b as u32, w));
-        undir[a].push(b as u32);
-        undir[b].push(a as u32);
-        if !directed[i] {
-            adj[b].push((a as u32, w));
-        }
-    }
-
-    // Snap to nearest node in a connected component of >= 20 nodes (fast bounded BFS)
-    let mut by_dist: Vec<(f64, usize)> = (0..n)
-        .map(|i| (haversine_m(lat, lon, lats[i], lons[i]), i))
-        .collect();
-    by_dist.sort_by(|a, b| a.0.total_cmp(&b.0));
-
-    let min_comp = 20.min(n);
-    let mut source: Option<usize> = None;
-    let mut visited_stamp = vec![0u32; n];
-    let mut stamp = 0u32;
-    let mut queue: Vec<usize> = Vec::with_capacity(min_comp + 4);
-    for &(d, cand) in by_dist.iter().take(64) {
-        if d > 1500.0 && source.is_some() {
-            break;
-        }
-        stamp += 1;
-        queue.clear();
-        queue.push(cand);
-        visited_stamp[cand] = stamp;
-        let mut qi = 0;
-        while qi < queue.len() && queue.len() < min_comp {
-            let u = queue[qi];
-            qi += 1;
-            for &v in &undir[u] {
-                let vi = v as usize;
-                if visited_stamp[vi] != stamp {
-                    visited_stamp[vi] = stamp;
-                    queue.push(vi);
+    // Prefetch all leaf directories for the full radius_m circle in 1 parallel burst
+    // (typically 2-6 tiny ~20 KiB leaves) so Wave 1+ have ZERO leaf-directory RTTs.
+    let (ax0f, ay1f) = lonlat_to_tile_f(lon - dlon, lat - dlat_all, max_z);
+    let (ax1f, ay0f) = lonlat_to_tile_f(lon + dlon, lat + dlat_all, max_z);
+    let (ax0, ax1) = (ax0f.floor() as u64, ax1f.floor() as u64);
+    let (ay0, ay1) = (ay0f.floor() as u64, ay1f.floor() as u64);
+    let mut all_circle_tiles: Vec<(u8, u64, u64)> = Vec::new();
+    let init_r = radius_m.min(7_500.0);
+    let mut loaded_tiles: HashSet<(u64, u64)> = HashSet::new();
+    let mut highway_tiles: HashSet<(u64, u64)> = HashSet::new();
+    let mut wave_tiles: Vec<(u8, u64, u64)> = Vec::new();
+    for x in ax0..=ax1 {
+        for y in ay0..=ay1 {
+            let (lon_w, lat_n) = tile_pixel_to_lonlat(max_z, x, y, 0.0, 0.0, 1.0);
+            let (lon_e, lat_s) = tile_pixel_to_lonlat(max_z, x, y, 1.0, 1.0, 1.0);
+            let clat = lat.clamp(lat_s, lat_n);
+            let clon = lon.clamp(lon_w, lon_e);
+            let d = haversine_m(lat, lon, clat, clon);
+            if d <= radius_m {
+                all_circle_tiles.push((max_z, x, y));
+                if d <= init_r {
+                    loaded_tiles.insert((x, y));
+                    wave_tiles.push((max_z, x, y));
                 }
             }
         }
-        if queue.len() >= min_comp {
-            source = Some(cand);
-            break;
-        }
     }
-    let src = source.unwrap_or(by_dist[0].1);
+    if wave_tiles.is_empty() {
+        let (xf, yf) = lonlat_to_tile_f(lon, lat, max_z);
+        let (tx, ty) = (xf.floor() as u64, yf.floor() as u64);
+        loaded_tiles.insert((tx, ty));
+        wave_tiles.push((max_z, tx, ty));
+        all_circle_tiles.push((max_z, tx, ty));
+    }
+    if all_circle_tiles.len() <= max_tiles {
+        let _ = prefetch_leaves_async(
+            &url,
+            &root_entries,
+            leaf_off,
+            internal_comp,
+            &all_circle_tiles,
+            &pm_cache,
+        )
+        .await;
+    }
 
-    // Dijkstra from src up to max_seconds
     use std::cmp::Ordering;
     use std::collections::BinaryHeap;
 
@@ -1698,33 +2457,831 @@ pub fn isochrone_pmtiles(
         }
     }
 
-    let mut dist = vec![f64::INFINITY; n];
-    let mut heap = BinaryHeap::new();
-    dist[src] = 0.0;
-    heap.push(State {
-        cost: 0.0,
-        node: src,
-    });
+    let mut connectors: FastU64Map<(f64, f64)> =
+        HashMap::with_capacity_and_hasher(131_072, FastU64BuildHasher::default());
+    let mut seen_segs: FastU64Set =
+        HashSet::with_capacity_and_hasher(131_072, FastU64BuildHasher::default());
+    let mut pending_pairs: Vec<(u64, u64, f64, bool, bool)> = Vec::new();
+    let mut node_index: FastU64Map<usize> =
+        HashMap::with_capacity_and_hasher(131_072, FastU64BuildHasher::default());
+    let mut lats: Vec<f64> = Vec::with_capacity(131_072);
+    let mut lons: Vec<f64> = Vec::with_capacity(131_072);
+    let mut node_tile: Vec<(u64, u64)> = Vec::with_capacity(131_072);
+    let mut adj: Vec<Vec<(u32, f64)>> = Vec::with_capacity(131_072);
+    let mut undir: Vec<Vec<u32>> = Vec::with_capacity(65_536);
+    let mut dist: Vec<f64> = Vec::with_capacity(131_072);
+    let mut heap: BinaryHeap<State> = BinaryHeap::new();
+    let mut snapped = false;
 
-    while let Some(State { cost, node }) = heap.pop() {
-        if cost > dist[node] || cost > max_seconds {
+    let max_tile_idx = (1u64 << max_z) - 1;
+    let tile_size_m =
+        (40_075_016.686 * lat.to_radians().cos().abs().max(0.1)) / (1u64 << max_z) as f64;
+
+    for _wave in 0..4 {
+        let tiles_data = fetch_cached_transport_tiles_async(
+            &url,
+            &cache_key,
+            &root_entries,
+            leaf_off,
+            tile_off,
+            internal_comp,
+            tile_comp,
+            &wave_tiles,
+            &pm_cache,
+            &excluded,
+            &mode,
+            respects_oneway,
+            bake_time,
+        )
+        .await?;
+
+        for ((tx, ty), td) in &tiles_data {
+            if td.has_highway {
+                highway_tiles.insert((*tx, *ty));
+            }
+            for &(cid, la, lo) in &td.connectors {
+                connectors.entry(cid).or_insert((la, lo));
+            }
+        }
+
+        let need_undir = !snapped;
+        let get_or_add_node = |cid: u64,
+                               la: f64,
+                               lo: f64,
+                               node_index: &mut FastU64Map<usize>,
+                               lats: &mut Vec<f64>,
+                               lons: &mut Vec<f64>,
+                               node_tile: &mut Vec<(u64, u64)>,
+                               adj: &mut Vec<Vec<(u32, f64)>>,
+                               undir: &mut Vec<Vec<u32>>,
+                               dist: &mut Vec<f64>|
+         -> usize {
+            if let Some(&idx) = node_index.get(&cid) {
+                return idx;
+            }
+            let idx = lats.len();
+            node_index.insert(cid, idx);
+            lats.push(la);
+            lons.push(lo);
+            let (xf, yf) = lonlat_to_tile_f(lo, la, max_z);
+            node_tile.push((xf.floor() as u64, yf.floor() as u64));
+            adj.push(Vec::new());
+            if need_undir {
+                undir.push(Vec::new());
+            }
+            dist.push(f64::INFINITY);
+            idx
+        };
+
+        let add_pair = |ca: u64,
+                        cb: u64,
+                        speed: f64,
+                        fwd: bool,
+                        bwd: bool,
+                        connectors: &FastU64Map<(f64, f64)>,
+                        node_index: &mut FastU64Map<usize>,
+                        lats: &mut Vec<f64>,
+                        lons: &mut Vec<f64>,
+                        node_tile: &mut Vec<(u64, u64)>,
+                        adj: &mut Vec<Vec<(u32, f64)>>,
+                        undir: &mut Vec<Vec<u32>>,
+                        dist: &mut Vec<f64>,
+                        heap: &mut BinaryHeap<State>|
+         -> bool {
+            let (Some(&(la_a, lo_a)), Some(&(la_b, lo_b))) = (connectors.get(&ca), connectors.get(&cb))
+            else {
+                return false;
+            };
+            let na = get_or_add_node(ca, la_a, lo_a, node_index, lats, lons, node_tile, adj, undir, dist);
+            let nb = get_or_add_node(cb, la_b, lo_b, node_index, lats, lons, node_tile, adj, undir, dist);
+            if na == nb {
+                return true;
+            }
+            let w = (haversine_m(la_a, lo_a, la_b, lo_b) / speed) / dijkstra_speed;
+            if need_undir {
+                undir[na].push(nb as u32);
+                undir[nb].push(na as u32);
+            }
+            if fwd {
+                adj[na].push((nb as u32, w));
+                if dist[na] < max_seconds && dist[na] + w < dist[nb] {
+                    dist[nb] = dist[na] + w;
+                    heap.push(State { cost: dist[nb], node: nb });
+                }
+            }
+            if bwd {
+                adj[nb].push((na as u32, w));
+                if dist[nb] < max_seconds && dist[nb] + w < dist[na] {
+                    dist[na] = dist[nb] + w;
+                    heap.push(State { cost: dist[na], node: na });
+                }
+            }
+            true
+        };
+
+        if !pending_pairs.is_empty() {
+            let mut still_pending = Vec::new();
+            for (ca, cb, spd, fwd, bwd) in pending_pairs.drain(..) {
+                if !add_pair(
+                    ca,
+                    cb,
+                    spd,
+                    fwd,
+                    bwd,
+                    &connectors,
+                    &mut node_index,
+                    &mut lats,
+                    &mut lons,
+                    &mut node_tile,
+                    &mut adj,
+                    &mut undir,
+                    &mut dist,
+                    &mut heap,
+                ) {
+                    still_pending.push((ca, cb, spd, fwd, bwd));
+                }
+            }
+            pending_pairs = still_pending;
+        }
+
+        for (_, td) in &tiles_data {
+            for seg in &td.segments {
+                if !seen_segs.insert(seg.seg_key) {
+                    continue;
+                }
+                let s = seg.cid_start as usize;
+                let e = s + seg.cid_len as usize;
+                for w in td.seg_cids[s..e].windows(2) {
+                    if !add_pair(
+                        w[0],
+                        w[1],
+                        seg.speed_m_s,
+                        seg.fwd,
+                        seg.bwd,
+                        &connectors,
+                        &mut node_index,
+                        &mut lats,
+                        &mut lons,
+                        &mut node_tile,
+                        &mut adj,
+                        &mut undir,
+                        &mut dist,
+                        &mut heap,
+                    ) {
+                        pending_pairs.push((w[0], w[1], seg.speed_m_s, seg.fwd, seg.bwd));
+                    }
+                }
+            }
+        }
+
+        if !snapped {
+            let n = lats.len();
+            if n == 0 {
+                return Ok(Some((0, 0, 0.0, Vec::new())));
+            }
+            let mut by_dist: Vec<(f64, usize)> = (0..n)
+                .map(|i| (haversine_m(lat, lon, lats[i], lons[i]), i))
+                .collect();
+            by_dist.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+            let min_comp = 20.min(n);
+            let mut source: Option<usize> = None;
+            let mut visited_stamp = vec![0u32; n];
+            let mut stamp = 0u32;
+            let mut queue: Vec<usize> = Vec::with_capacity(min_comp + 4);
+            for &(d, cand) in by_dist.iter().take(64) {
+                if d > 1500.0 && source.is_some() {
+                    break;
+                }
+                stamp += 1;
+                queue.clear();
+                queue.push(cand);
+                visited_stamp[cand] = stamp;
+                let mut qi = 0;
+                while qi < queue.len() && queue.len() < min_comp {
+                    let u = queue[qi];
+                    qi += 1;
+                    for &v in &undir[u] {
+                        let vi = v as usize;
+                        if visited_stamp[vi] != stamp {
+                            visited_stamp[vi] = stamp;
+                            queue.push(vi);
+                        }
+                    }
+                }
+                if queue.len() >= min_comp {
+                    source = Some(cand);
+                    break;
+                }
+            }
+            let src = source.unwrap_or(by_dist[0].1);
+            dist[src] = 0.0;
+            heap.push(State { cost: 0.0, node: src });
+            snapped = true;
+            // Free undirected adjacency after Wave 0 snap (never needed again).
+            undir = Vec::new();
+        }
+
+        while let Some(State { cost, node }) = heap.pop() {
+            if cost > dist[node] || cost > max_seconds {
+                continue;
+            }
+            for &(nxt, w) in &adj[node] {
+                let ni = nxt as usize;
+                let nc = cost + w;
+                if nc <= max_seconds && nc < dist[ni] {
+                    dist[ni] = nc;
+                    heap.push(State { cost: nc, node: ni });
+                }
+            }
+        }
+
+        // Precompute the set of loaded boundary tiles once per wave (~100 tiles)
+        // instead of testing 8 neighbors for every reached node (~100k nodes).
+        let mut boundary_tiles: HashSet<(u64, u64)> = HashSet::new();
+        for &(ltx, lty) in &loaded_tiles {
+            let is_b = (-1i64..=1).any(|dx| {
+                (-1i64..=1).any(|dy| {
+                    if dx == 0 && dy == 0 {
+                        return false;
+                    }
+                    let nx = (ltx as i64 + dx).clamp(0, max_tile_idx as i64) as u64;
+                    let ny = (lty as i64 + dy).clamp(0, max_tile_idx as i64) as u64;
+                    !loaded_tiles.contains(&(nx, ny))
+                })
+            });
+            if is_b {
+                boundary_tiles.insert((ltx, lty));
+            }
+        }
+
+        let mut best_in_boundary_tile: HashMap<(u64, u64), (f64, f64, f64)> = HashMap::new();
+        for u in 0..lats.len() {
+            let du = dist[u];
+            if du >= max_seconds {
+                continue;
+            }
+            let ut = node_tile[u];
+            if !boundary_tiles.contains(&ut) {
+                continue;
+            }
+            best_in_boundary_tile
+                .entry(ut)
+                .and_modify(|e| {
+                    if du < e.0 {
+                        *e = (du, lats[u], lons[u]);
+                    }
+                })
+                .or_insert((du, lats[u], lons[u]));
+        }
+
+        let mut next_tiles_set: HashSet<(u64, u64)> = HashSet::new();
+        for ((btx, bty), (min_du, bla, blo)) in best_in_boundary_tile {
+            let tile_speed = if !bake_time {
+                dijkstra_speed
+            } else if highway_tiles.contains(&(btx, bty)) {
+                31.5
+            } else {
+                15.5
+            };
+            let rem_m = (max_seconds - min_du) * tile_speed + 250.0;
+            let step = ((rem_m / tile_size_m).ceil() as i64).clamp(1, 6);
+            for dx in -step..=step {
+                for dy in -step..=step {
+                    if dx == 0 && dy == 0 {
+                        continue;
+                    }
+                    let nx = (btx as i64 + dx).clamp(0, max_tile_idx as i64) as u64;
+                    let ny = (bty as i64 + dy).clamp(0, max_tile_idx as i64) as u64;
+                    if loaded_tiles.contains(&(nx, ny)) || next_tiles_set.contains(&(nx, ny)) {
+                        continue;
+                    }
+                    let (lon_w, lat_n) = tile_pixel_to_lonlat(max_z, nx, ny, 0.0, 0.0, 1.0);
+                    let (lon_e, lat_s) = tile_pixel_to_lonlat(max_z, nx, ny, 1.0, 1.0, 1.0);
+                    let clat_u = bla.clamp(lat_s, lat_n);
+                    let clon_u = blo.clamp(lon_w, lon_e);
+                    if haversine_m(bla, blo, clat_u, clon_u) <= rem_m {
+                        let clat_o = lat.clamp(lat_s, lat_n);
+                        let clon_o = lon.clamp(lon_w, lon_e);
+                        if haversine_m(lat, lon, clat_o, clon_o) <= radius_m {
+                            next_tiles_set.insert((nx, ny));
+                        }
+                    }
+                }
+            }
+        }
+
+        if next_tiles_set.is_empty() || loaded_tiles.len() + next_tiles_set.len() > max_tiles {
+            break;
+        }
+        wave_tiles.clear();
+        for (nx, ny) in next_tiles_set {
+            loaded_tiles.insert((nx, ny));
+            wave_tiles.push((max_z, nx, ny));
+        }
+    }
+
+    // Compute exact reached_count and max_radius_m in Rust, and deduplicate large
+    // point clouds (>= 200 nodes) into 1 representative point per concave_boundary
+    // base lattice cell PLUS the 4 exact bbox extremals. Because every coarsening
+    // step doubles cell size by 2^k, floor(x / (2^k * c)) == floor(floor(x / c) / 2^k),
+    // guaranteeing 100% identical concave_boundary, bbox, area_km2, and stats with
+    // ~99% fewer Python tuples allocated.
+    let mut reached_indices: Vec<usize> = Vec::new();
+    let mut max_radius_m: f64 = 0.0;
+    let mut min_lat_i: usize = 0;
+    let mut max_lat_i: usize = 0;
+    let mut min_lon_i: usize = 0;
+    let mut max_lon_i: usize = 0;
+    for i in 0..lats.len() {
+        if dist[i] <= max_seconds {
+            if reached_indices.is_empty() {
+                min_lat_i = i;
+                max_lat_i = i;
+                min_lon_i = i;
+                max_lon_i = i;
+            } else {
+                if lats[i] < lats[min_lat_i] {
+                    min_lat_i = i;
+                }
+                if lats[i] > lats[max_lat_i] {
+                    max_lat_i = i;
+                }
+                if lons[i] < lons[min_lon_i] {
+                    min_lon_i = i;
+                }
+                if lons[i] > lons[max_lon_i] {
+                    max_lon_i = i;
+                }
+            }
+            let d = haversine_m(lat, lon, lats[i], lons[i]);
+            if d > max_radius_m {
+                max_radius_m = d;
+            }
+            reached_indices.push(i);
+        }
+    }
+    let reached_count = reached_indices.len();
+    let sampled_coords: Vec<(f64, f64)> = if reached_count < 200 {
+        reached_indices.iter().map(|&i| (lats[i], lons[i])).collect()
+    } else {
+        let cell_m = (max_radius_m.max(1.0) / 40.0).max(60.0);
+        let mpd_lat = 110_540.0;
+        let mpd_lon = 111_320.0 * lat.to_radians().cos().max(1e-6);
+        let cell_lat_deg = cell_m / mpd_lat;
+        let cell_lon_deg = cell_m / mpd_lon;
+        let mut seen_cells: HashSet<(i32, i32)> = HashSet::with_capacity(2048);
+        let mut pts: Vec<(f64, f64)> = Vec::with_capacity(2048);
+        for &ei in &[min_lat_i, max_lat_i, min_lon_i, max_lon_i] {
+            let cx = ((lons[ei] - lon) / cell_lon_deg).floor() as i32;
+            let cy = ((lats[ei] - lat) / cell_lat_deg).floor() as i32;
+            seen_cells.insert((cx, cy));
+            pts.push((lats[ei], lons[ei]));
+        }
+        for &i in &reached_indices {
+            let cx = ((lons[i] - lon) / cell_lon_deg).floor() as i32;
+            let cy = ((lats[i] - lat) / cell_lat_deg).floor() as i32;
+            if seen_cells.insert((cx, cy)) {
+                pts.push((lats[i], lons[i]));
+            }
+        }
+        pts
+    };
+
+    Ok(Some((lats.len(), reached_count, max_radius_m, sampled_coords)))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn isochrone_pmtiles(
+    url: String,
+    root_bytes: Vec<u8>,
+    lat: f64,
+    lon: f64,
+    radius_m: f64,
+    excluded_classes: Vec<String>,
+    mode: String,
+    respects_oneway: bool,
+    bake_time: bool,
+    max_seconds: f64,
+    dijkstra_speed: f64,
+    cache_dir: String,
+    max_tiles: usize,
+) -> Result<Option<(usize, usize, f64, Vec<(f64, f64)>)>, String> {
+    runtime().block_on(isochrone_pmtiles_async(
+        url,
+        root_bytes,
+        lat,
+        lon,
+        radius_m,
+        excluded_classes,
+        mode,
+        respects_oneway,
+        bake_time,
+        max_seconds,
+        dijkstra_speed,
+        PathBuf::from(cache_dir),
+        max_tiles,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn route_pmtiles_async(
+    url: String,
+    root_bytes: Vec<u8>,
+    from_lat: f64,
+    from_lon: f64,
+    to_lat: f64,
+    to_lon: f64,
+    radius_m: f64,
+    excluded_classes: Vec<String>,
+    mode: String,
+    respects_oneway: bool,
+    bake_time: bool,
+    dijkstra_speed: f64,
+    cache_dir: PathBuf,
+    max_tiles: usize,
+) -> Result<Option<(f64, f64)>, String> {
+    if root_bytes.len() < 127 || &root_bytes[..7] != b"PMTiles" {
+        return Err("invalid pmroot bytes".to_string());
+    }
+    let u64_at = |o: usize| u64::from_le_bytes(root_bytes[o..o + 8].try_into().unwrap());
+    let root_off = u64_at(8) as usize;
+    let root_len = u64_at(16) as usize;
+    let leaf_off = u64_at(40);
+    let tile_off = u64_at(56);
+    let internal_comp = root_bytes[97];
+    let tile_comp = root_bytes[98];
+    let max_z = root_bytes[101];
+
+    let mid_lat = (from_lat + to_lat) * 0.5;
+    let mid_lon = (from_lon + to_lon) * 0.5;
+    let dlat = radius_m / 111_320.0;
+    let dlon = radius_m / (111_320.0 * mid_lat.to_radians().cos().abs().max(1e-6));
+    if mid_lon - dlon < -180.0 || mid_lon + dlon > 180.0 {
+        return Ok(None);
+    }
+
+    let root_raw = root_bytes
+        .get(root_off..root_off + root_len)
+        .ok_or("root dir out of bounds")?;
+    let root_dec = if internal_comp == 2 {
+        gunzip(root_raw)?
+    } else {
+        root_raw.to_vec()
+    };
+    let root_entries = decode_dir(&root_dec)?;
+
+    let url_hash = sha256_hex16(&url);
+    let mut excl_sorted = excluded_classes.clone();
+    excl_sorted.sort();
+    let cache_key = format!("{url_hash}_{mode}_{bake_time}_{}", excl_sorted.join(","));
+    let pm_cache = cache_dir.join("pmtiles").join(&url_hash);
+    let excluded: HashSet<String> = excluded_classes.into_iter().collect();
+
+    let (x0f, y1f) = lonlat_to_tile_f(mid_lon - dlon, mid_lat - dlat, max_z);
+    let (x1f, y0f) = lonlat_to_tile_f(mid_lon + dlon, mid_lat + dlat, max_z);
+    let (x0, x1) = (x0f.floor() as u64, x1f.floor() as u64);
+    let (y0, y1) = (y0f.floor() as u64, y1f.floor() as u64);
+
+    let straight_m = haversine_m(from_lat, from_lon, to_lat, to_lon);
+    let ellipse_limit = straight_m * 1.45 + 3_000.0;
+
+    let mut ellipse_tiles: Vec<(u8, u64, u64)> = Vec::new();
+    let mut circle_extra_tiles: Vec<(u8, u64, u64)> = Vec::new();
+    for x in x0..=x1 {
+        for y in y0..=y1 {
+            let (lon_w, lat_n) = tile_pixel_to_lonlat(max_z, x, y, 0.0, 0.0, 1.0);
+            let (lon_e, lat_s) = tile_pixel_to_lonlat(max_z, x, y, 1.0, 1.0, 1.0);
+            let clat_m = mid_lat.clamp(lat_s, lat_n);
+            let clon_m = mid_lon.clamp(lon_w, lon_e);
+            if haversine_m(mid_lat, mid_lon, clat_m, clon_m) > radius_m {
+                continue;
+            }
+            let clat_a = from_lat.clamp(lat_s, lat_n);
+            let clon_a = from_lon.clamp(lon_w, lon_e);
+            let clat_b = to_lat.clamp(lat_s, lat_n);
+            let clon_b = to_lon.clamp(lon_w, lon_e);
+            let d_ab = haversine_m(from_lat, from_lon, clat_a, clon_a)
+                + haversine_m(to_lat, to_lon, clat_b, clon_b);
+            if d_ab <= ellipse_limit {
+                ellipse_tiles.push((max_z, x, y));
+            } else {
+                circle_extra_tiles.push((max_z, x, y));
+            }
+        }
+    }
+    if ellipse_tiles.is_empty() || ellipse_tiles.len() > max_tiles {
+        return Ok(None);
+    }
+
+    use std::cmp::Ordering;
+    use std::collections::BinaryHeap;
+
+    #[derive(Copy, Clone)]
+    struct AStarState {
+        f_cost: f64,
+        g_cost: f64,
+        node: usize,
+    }
+    impl PartialEq for AStarState {
+        fn eq(&self, other: &Self) -> bool {
+            self.f_cost == other.f_cost && self.node == other.node
+        }
+    }
+    impl Eq for AStarState {}
+    impl Ord for AStarState {
+        fn cmp(&self, other: &Self) -> Ordering {
+            other
+                .f_cost
+                .total_cmp(&self.f_cost)
+                .then_with(|| self.node.cmp(&other.node))
+        }
+    }
+    impl PartialOrd for AStarState {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+
+    let mut connectors: FastU64Map<(f64, f64)> =
+        HashMap::with_capacity_and_hasher(65_536, FastU64BuildHasher::default());
+    let mut seen_segs: FastU64Set =
+        HashSet::with_capacity_and_hasher(65_536, FastU64BuildHasher::default());
+    let mut pending_pairs: Vec<(u64, u64, f64, bool, bool)> = Vec::new();
+    let mut node_index: FastU64Map<usize> =
+        HashMap::with_capacity_and_hasher(65_536, FastU64BuildHasher::default());
+    let mut lats: Vec<f64> = Vec::with_capacity(65_536);
+    let mut lons: Vec<f64> = Vec::with_capacity(65_536);
+    let mut adj: Vec<Vec<(u32, f64, f64)>> = Vec::with_capacity(65_536);
+    let mut undir: Vec<Vec<u32>> = Vec::with_capacity(65_536);
+
+    let max_heur_speed = if bake_time { 40.0 } else { dijkstra_speed };
+
+    // Wave 0 = elliptical corridor (~60% fewer tiles than full circle);
+    // Wave 1 (only if needed) = remaining circle tiles for large detours.
+    for wave in 0..2 {
+        let wave_tiles = if wave == 0 {
+            &ellipse_tiles
+        } else {
+            if circle_extra_tiles.is_empty()
+                || ellipse_tiles.len() + circle_extra_tiles.len() > max_tiles
+            {
+                return Ok(None);
+            }
+            &circle_extra_tiles
+        };
+
+        let tiles_data = fetch_cached_transport_tiles_async(
+            &url,
+            &cache_key,
+            &root_entries,
+            leaf_off,
+            tile_off,
+            internal_comp,
+            tile_comp,
+            wave_tiles,
+            &pm_cache,
+            &excluded,
+            &mode,
+            respects_oneway,
+            bake_time,
+        )
+        .await?;
+
+        for (_, td) in &tiles_data {
+            for &(cid, la, lo) in &td.connectors {
+                connectors.entry(cid).or_insert((la, lo));
+            }
+        }
+
+        let get_or_add = |cid: u64,
+                          la: f64,
+                          lo: f64,
+                          node_index: &mut FastU64Map<usize>,
+                          lats: &mut Vec<f64>,
+                          lons: &mut Vec<f64>,
+                          adj: &mut Vec<Vec<(u32, f64, f64)>>,
+                          undir: &mut Vec<Vec<u32>>|
+         -> usize {
+            if let Some(&idx) = node_index.get(&cid) {
+                return idx;
+            }
+            let idx = lats.len();
+            node_index.insert(cid, idx);
+            lats.push(la);
+            lons.push(lo);
+            adj.push(Vec::new());
+            undir.push(Vec::new());
+            idx
+        };
+
+        let add_pair = |ca: u64,
+                        cb: u64,
+                        spd: f64,
+                        fwd: bool,
+                        bwd: bool,
+                        connectors: &FastU64Map<(f64, f64)>,
+                        node_index: &mut FastU64Map<usize>,
+                        lats: &mut Vec<f64>,
+                        lons: &mut Vec<f64>,
+                        adj: &mut Vec<Vec<(u32, f64, f64)>>,
+                        undir: &mut Vec<Vec<u32>>|
+         -> bool {
+            let (Some(&(la_a, lo_a)), Some(&(la_b, lo_b))) = (connectors.get(&ca), connectors.get(&cb))
+            else {
+                return false;
+            };
+            let na = get_or_add(ca, la_a, lo_a, node_index, lats, lons, adj, undir);
+            let nb = get_or_add(cb, la_b, lo_b, node_index, lats, lons, adj, undir);
+            if na == nb {
+                return true;
+            }
+            let len_m = haversine_m(la_a, lo_a, la_b, lo_b);
+            let w_s = (len_m / spd) / dijkstra_speed;
+            undir[na].push(nb as u32);
+            undir[nb].push(na as u32);
+            if fwd {
+                adj[na].push((nb as u32, w_s, len_m));
+            }
+            if bwd {
+                adj[nb].push((na as u32, w_s, len_m));
+            }
+            true
+        };
+
+        if !pending_pairs.is_empty() {
+            let mut still_pending = Vec::new();
+            for (ca, cb, spd, fwd, bwd) in pending_pairs.drain(..) {
+                if !add_pair(
+                    ca,
+                    cb,
+                    spd,
+                    fwd,
+                    bwd,
+                    &connectors,
+                    &mut node_index,
+                    &mut lats,
+                    &mut lons,
+                    &mut adj,
+                    &mut undir,
+                ) {
+                    still_pending.push((ca, cb, spd, fwd, bwd));
+                }
+            }
+            pending_pairs = still_pending;
+        }
+
+        for (_, td) in &tiles_data {
+            for seg in &td.segments {
+                if !seen_segs.insert(seg.seg_key) {
+                    continue;
+                }
+                let s = seg.cid_start as usize;
+                let e = s + seg.cid_len as usize;
+                for w in td.seg_cids[s..e].windows(2) {
+                    if !add_pair(
+                        w[0],
+                        w[1],
+                        seg.speed_m_s,
+                        seg.fwd,
+                        seg.bwd,
+                        &connectors,
+                        &mut node_index,
+                        &mut lats,
+                        &mut lons,
+                        &mut adj,
+                        &mut undir,
+                    ) {
+                        pending_pairs.push((w[0], w[1], seg.speed_m_s, seg.fwd, seg.bwd));
+                    }
+                }
+            }
+        }
+
+        let n = lats.len();
+        if n == 0 {
             continue;
         }
-        for &(nxt, w) in &adj[node] {
-            let ni = nxt as usize;
-            let nc = cost + w;
-            if nc <= max_seconds && nc < dist[ni] {
-                dist[ni] = nc;
-                heap.push(State { cost: nc, node: ni });
+
+        let snap_point = |qlat: f64, qlon: f64| -> Option<usize> {
+            let mut cands: Vec<(f64, usize)> = Vec::new();
+            for i in 0..n {
+                let d = haversine_m(qlat, qlon, lats[i], lons[i]);
+                if d <= 1500.0 {
+                    cands.push((d, i));
+                }
+            }
+            if cands.is_empty() {
+                return None;
+            }
+            cands.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let min_comp = 20.min(n);
+            let mut visited_stamp = vec![0u32; n];
+            let mut stamp = 0u32;
+            let mut queue: Vec<usize> = Vec::with_capacity(min_comp + 4);
+            for &(_, cand) in cands.iter().take(64) {
+                stamp += 1;
+                queue.clear();
+                queue.push(cand);
+                visited_stamp[cand] = stamp;
+                let mut qi = 0;
+                while qi < queue.len() && queue.len() < min_comp {
+                    let u = queue[qi];
+                    qi += 1;
+                    for &v in &undir[u] {
+                        let vi = v as usize;
+                        if visited_stamp[vi] != stamp {
+                            visited_stamp[vi] = stamp;
+                            queue.push(vi);
+                        }
+                    }
+                }
+                if queue.len() >= min_comp {
+                    return Some(cand);
+                }
+            }
+            Some(cands[0].1)
+        };
+
+        let (Some(src), Some(dst)) = (snap_point(from_lat, from_lon), snap_point(to_lat, to_lon))
+        else {
+            continue;
+        };
+        if src == dst {
+            return Ok(Some((0.0, 0.0)));
+        }
+
+        let dst_lat = lats[dst];
+        let dst_lon = lons[dst];
+        let mut g_cost = vec![f64::INFINITY; n];
+        let mut dist_m = vec![0.0f64; n];
+        let mut heap: BinaryHeap<AStarState> = BinaryHeap::new();
+        g_cost[src] = 0.0;
+        let h0 = haversine_m(lats[src], lons[src], dst_lat, dst_lon) / max_heur_speed;
+        heap.push(AStarState {
+            f_cost: h0,
+            g_cost: 0.0,
+            node: src,
+        });
+
+        while let Some(AStarState { g_cost: gu, node: u, .. }) = heap.pop() {
+            if u == dst {
+                return Ok(Some((gu, dist_m[dst])));
+            }
+            if gu > g_cost[u] {
+                continue;
+            }
+            for &(nxt, w_s, len_m) in &adj[u] {
+                let ni = nxt as usize;
+                let ng = gu + w_s;
+                if ng < g_cost[ni] {
+                    g_cost[ni] = ng;
+                    dist_m[ni] = dist_m[u] + len_m;
+                    let h = haversine_m(lats[ni], lons[ni], dst_lat, dst_lon) / max_heur_speed;
+                    heap.push(AStarState {
+                        f_cost: ng + h,
+                        g_cost: ng,
+                        node: ni,
+                    });
+                }
             }
         }
     }
 
-    let mut reached_coords = Vec::new();
-    for i in 0..n {
-        if dist[i] <= max_seconds {
-            reached_coords.push((lats[i], lons[i]));
-        }
-    }
-    Ok(Some((n, reached_coords)))
+    Ok(None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn route_pmtiles(
+    url: String,
+    root_bytes: Vec<u8>,
+    from_lat: f64,
+    from_lon: f64,
+    to_lat: f64,
+    to_lon: f64,
+    radius_m: f64,
+    excluded_classes: Vec<String>,
+    mode: String,
+    respects_oneway: bool,
+    bake_time: bool,
+    dijkstra_speed: f64,
+    cache_dir: String,
+    max_tiles: usize,
+) -> Result<Option<(f64, f64)>, String> {
+    runtime().block_on(route_pmtiles_async(
+        url,
+        root_bytes,
+        from_lat,
+        from_lon,
+        to_lat,
+        to_lon,
+        radius_m,
+        excluded_classes,
+        mode,
+        respects_oneway,
+        bake_time,
+        dijkstra_speed,
+        PathBuf::from(cache_dir),
+        max_tiles,
+    ))
 }

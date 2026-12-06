@@ -708,6 +708,7 @@ fn fetch_sparse_parquet_slices(
 /// Query Overture PMTiles v3 over HTTP/2 using bundled root bytes, returning
 /// decoded MVT features as `(layer, lat, lon, distance_m, area_m2, props_dict)`.
 #[pyfunction]
+#[pyo3(signature = (url, root_bytes, layers, lat, lon, radius_m, point_in_poly_only, cache_dir, name_filters=None, cat_filters=None))]
 #[allow(clippy::too_many_arguments)]
 fn pmtiles_query(
     py: Python<'_>,
@@ -719,6 +720,8 @@ fn pmtiles_query(
     radius_m: f64,
     point_in_poly_only: bool,
     cache_dir: String,
+    name_filters: Option<Vec<String>>,
+    cat_filters: Option<Vec<String>>,
 ) -> PyResult<Option<Vec<(String, f64, f64, f64, f64, Py<PyDict>)>>> {
     let feats_opt = py
         .detach(move || {
@@ -731,6 +734,8 @@ fn pmtiles_query(
                 radius_m,
                 point_in_poly_only,
                 cache_dir,
+                name_filters,
+                cat_filters,
             )
         })
         .map_err(PyRuntimeError::new_err)?;
@@ -804,7 +809,7 @@ fn pmtiles_isochrone(
     dijkstra_speed: f64,
     cache_dir: String,
     max_tiles: usize,
-) -> PyResult<Option<(usize, Vec<(f64, f64)>)>> {
+) -> PyResult<Option<(usize, usize, f64, Vec<(f64, f64)>)>> {
     py.detach(|| {
         pmtiles::isochrone_pmtiles(
             url,
@@ -825,6 +830,46 @@ fn pmtiles_isochrone(
     .map_err(PyRuntimeError::new_err)
 }
 
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn pmtiles_route(
+    py: Python<'_>,
+    url: String,
+    root_bytes: Vec<u8>,
+    from_lat: f64,
+    from_lon: f64,
+    to_lat: f64,
+    to_lon: f64,
+    radius_m: f64,
+    excluded_classes: Vec<String>,
+    mode: String,
+    respects_oneway: bool,
+    bake_time: bool,
+    dijkstra_speed: f64,
+    cache_dir: String,
+    max_tiles: usize,
+) -> PyResult<Option<(f64, f64)>> {
+    py.detach(|| {
+        pmtiles::route_pmtiles(
+            url,
+            root_bytes,
+            from_lat,
+            from_lon,
+            to_lat,
+            to_lon,
+            radius_m,
+            excluded_classes,
+            mode,
+            respects_oneway,
+            bake_time,
+            dijkstra_speed,
+            cache_dir,
+            max_tiles,
+        )
+    })
+    .map_err(PyRuntimeError::new_err)
+}
+
 #[pymodule]
 fn placeroot_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(build_graph_arrays, m)?)?;
@@ -833,6 +878,7 @@ fn placeroot_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(pmtiles_query, m)?)?;
     m.add_function(wrap_pyfunction!(pmtiles_build_graph, m)?)?;
     m.add_function(wrap_pyfunction!(pmtiles_isochrone, m)?)?;
+    m.add_function(wrap_pyfunction!(pmtiles_route, m)?)?;
     m.add_class::<Csr>()?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())

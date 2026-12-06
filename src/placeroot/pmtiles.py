@@ -100,6 +100,8 @@ def query(
     *,
     point_in_poly_only: bool = False,
     type_: str | None = None,
+    name_filters: list[str] | None = None,
+    cat_filters: list[str] | None = None,
 ) -> list[tuple[str, float, float, float, float, dict]] | None:
     """Query Overture PMTiles for `(theme, layers)`, returning decoded features or None."""
     target = _can_use_public_pmtiles(theme, type_=type_)
@@ -116,6 +118,8 @@ def query(
             float(radius_m),
             bool(point_in_poly_only),
             str(cache.cache_dir()),
+            name_filters,
+            cat_filters,
         )
     except Exception as e:  # noqa: BLE001 - strictly best-effort fast path
         logger.debug("pmtiles fallback for %s/%s: %s", theme, layers, e)
@@ -167,7 +171,7 @@ def isochrone(
     max_seconds: float,
     dijkstra_speed: float,
     max_tiles: int = 400,
-) -> tuple[int, list[tuple[float, float]]] | None:
+) -> tuple[int, int, float, list[tuple[float, float]]] | None:
     """Compute isochrone reached (lat, lon) directly in Rust from transportation.pmtiles."""
     target = _can_use_public_pmtiles("transportation", type_="segment")
     if target is None:
@@ -191,4 +195,44 @@ def isochrone(
         )
     except Exception as e:  # noqa: BLE001 - strictly best-effort fast path
         logger.debug("pmtiles isochrone fallback: %s", e)
+        return None
+
+
+def route(
+    from_lat: float,
+    from_lon: float,
+    to_lat: float,
+    to_lon: float,
+    radius_m: float,
+    excluded_classes: list[str],
+    mode: str,
+    respects_oneway: bool,
+    bake_time: bool,
+    dijkstra_speed: float,
+    max_tiles: int = 400,
+) -> tuple[float, float] | None:
+    """Compute shortest-path (duration_s, distance_m) in Rust from transportation.pmtiles."""
+    target = _can_use_public_pmtiles("transportation", type_="segment")
+    if target is None:
+        return None
+    url, root_bytes = target
+    try:
+        return native.pmtiles_route(
+            url,
+            root_bytes,
+            float(from_lat),
+            float(from_lon),
+            float(to_lat),
+            float(to_lon),
+            float(radius_m),
+            list(excluded_classes),
+            mode,
+            bool(respects_oneway),
+            bool(bake_time),
+            float(dijkstra_speed),
+            str(cache.cache_dir()),
+            int(max_tiles),
+        )
+    except Exception as e:  # noqa: BLE001 - strictly best-effort fast path
+        logger.debug("pmtiles route fallback: %s", e)
         return None

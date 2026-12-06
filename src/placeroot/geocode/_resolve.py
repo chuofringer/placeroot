@@ -269,22 +269,23 @@ def _resolve_place_impl(
     # "Colosseo Roma" does not return Rome the city as the pin.
     search_query = place_query if city_bounded and place_query != query else query
     if city_bounded and near_lat is not None and near_lon is not None:
-        # #476: the pin bounds geocode's own search, not just its output.
-        # Filtering afterwards (below, kept as belt-and-braces) had already
-        # let the unconstrained pass match "Marina Bay Sands" to five
-        # "Marina Bay" neighbourhoods in the US by spelling, anchor its
-        # places fallback on Marina, California, and schedule that box's
-        # tiles for background download — for a query the caller had
-        # pinned to Singapore. With the constraint, divisions outside the
-        # city-hint radius are never candidates, and geocode anchors its
-        # places search on the pin instead of guessing from the words.
-        geocode_hits = _pkg.geocode(
-            search_query,
-            limit=_pkg._RESOLVE_OVERFETCH,
-            lang=lang,
-            near=(near_lat, near_lon, _pkg._CITY_HINT_RADIUS_M),
-            **country_kw,
-        )
+        from placeroot import pmtiles as _pmtiles
+        from placeroot.geocode import _detailed as _det
+
+        skip_fb = alias_pin is not None and _pmtiles.enabled()
+        if skip_fb:
+            _det._SKIP_PLACES_FALLBACK.active = True
+        try:
+            geocode_hits = _pkg.geocode(
+                search_query,
+                limit=_pkg._RESOLVE_OVERFETCH,
+                lang=lang,
+                near=(near_lat, near_lon, _pkg._CITY_HINT_RADIUS_M),
+                **country_kw,
+            )
+        finally:
+            if skip_fb:
+                _det._SKIP_PLACES_FALLBACK.active = False
         geocode_hits = [
             r
             for r in geocode_hits
@@ -487,51 +488,51 @@ def _resolve_place_impl(
                         ):
                             alias_pin_matched = True
 
-        # Fast path 2: when PMTiles is enabled and we have a phrase + reference
-        # (no alias_pin, no guessed split anchor), probe within 2 km first
-        # (~0.5s via PMTiles). Most city-center landmarks sit inside 2 km of
-        # the city centroid; if geocode_hits already found an exact local place
-        # or the 2 km probe yields an exact/prefix/contains match, skip the
-        # 20 km DuckDB scan.
+        # Fast path 2: when PMTiles is enabled and we have a reference (no
+        # alias_pin, no guessed split anchor), check if geocode_hits already
+        # returned a literal exact/prefix place within 6 km, or probe 2 km ->
+        # 6 km via Rust-filtered PMTiles (~0.35-0.75s). Only fall through to
+        # the 20 km DuckDB + type-word scans when no literal match exists.
         pm_confident_hit = False
         if (
             not alias_pin_matched
             and alias_pin is None
             and split_cover_tokens is None
-            and type_token is None
         ):
             from placeroot import pmtiles as _pmtiles
 
             if _pmtiles.enabled():
                 if any(
                     r["type"] == "place"
-                    and geocode_place_labels.get(r["id"]) == _pkg._CONFIDENT_PLACE_LABEL
-                    and geo.haversine_m(ref_lat, ref_lon, r["lat"], r["lon"]) <= 2500.0
+                    and geocode_place_labels.get(r["id"]) in ("exact", "prefix")
+                    and geo.haversine_m(ref_lat, ref_lon, r["lat"], r["lon"]) <= 6500.0
                     for r in geocode_hits
                 ):
                     pm_confident_hit = True
                 elif phrase is not None:
-                    pm_rows = _pkg.overture.find_places(
-                        ref_lat,
-                        ref_lon,
-                        radius_m=2000,
-                        name=phrase,
-                        limit=_pkg._RESOLVE_OVERFETCH,
-                        allow_name_fallback=False,
-                    )
-                    if any(
-                        r.get("name")
-                        and _pkg._best_place_label(
-                            r["name"], query, query_alternates, context_words
+                    for probe_r in (2000, 6000):
+                        pm_rows = _pkg.overture.find_places(
+                            ref_lat,
+                            ref_lon,
+                            radius_m=probe_r,
+                            name=phrase,
+                            limit=_pkg._RESOLVE_OVERFETCH,
+                            allow_name_fallback=False,
                         )
-                        in ("exact", "prefix", "contains")
-                        for r in pm_rows
-                    ):
-                        for row in pm_rows:
-                            if row["id"] and row["id"] not in seen_place_ids:
-                                seen_place_ids.add(row["id"])
-                                place_rows.append(row)
-                        pm_confident_hit = True
+                        if any(
+                            r.get("name")
+                            and _pkg._best_place_label(
+                                r["name"], query, query_alternates, context_words
+                            )
+                            in ("exact", "prefix", "contains")
+                            for r in pm_rows
+                        ):
+                            for row in pm_rows:
+                                if row["id"] and row["id"] not in seen_place_ids:
+                                    seen_place_ids.add(row["id"])
+                                    place_rows.append(row)
+                            pm_confident_hit = True
+                            break
 
         if not alias_pin_matched and not pm_confident_hit:
             def _name_scan(token: str, fuzzy: bool) -> Callable[[], list[dict]]:

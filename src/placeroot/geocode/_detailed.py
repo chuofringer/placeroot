@@ -1,12 +1,14 @@
 """geocode(), geocode_batch() and geocode_detailed(): the division search pipeline."""
 
 import sys as _sys
+import threading
 
 from placeroot import geo, home_region
 from placeroot.geocode._divisions import NearConstraint
 from placeroot.geocode._ranking import DEFAULT_LIMIT
 
 _pkg = _sys.modules["placeroot.geocode"]
+_SKIP_PLACES_FALLBACK = threading.local()
 
 
 def geocode(
@@ -648,12 +650,15 @@ def geocode_detailed(
             # resolves. A pin, an alias, or a division match already in
             # hand is not a guess and schedules as before.
             speculative = divisions == [] and alias_hit is None and near is None
-            places = _pkg._query_places_fallback(
-                name_query,
-                anchor=anchor,
-                also=search_query,
-                schedule_tiles=not speculative,
-            )
+            if getattr(_SKIP_PLACES_FALLBACK, "active", False):
+                places = []
+            else:
+                places = _pkg._query_places_fallback(
+                    name_query,
+                    anchor=anchor,
+                    also=search_query,
+                    schedule_tiles=not speculative,
+                )
             if not places and len(anchor_options) > 1:
                 # The best reading of the query found nothing where it
                 # pointed. Ambiguous city names make that reading a coin

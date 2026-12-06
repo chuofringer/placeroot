@@ -640,19 +640,34 @@ def _query_places_fallback(
     rather than paying two unprunable scans of the live base theme per
     lookup — see recreation._from_source.
     """
-    # Fast path: when anchored, probe a 2 km PMTiles window around the anchor
-    # first (~0.4-0.6s cold) before falling back to the 20 km DuckDB scan.
+    # Fast path: when anchored, probe a 2 km then 6 km PMTiles window around
+    # the anchor using Rust name_filters pushdown (~0.35-0.75s cold, zero
+    # Python dict overhead for non-matching places) before 20 km DuckDB scan.
     if anchor is not None:
         from placeroot import pmtiles as _pmtiles
 
         if _pmtiles.enabled():
             lat, lon = anchor
-            fetched = _pkg.overture._pmtiles_fetch_places_and_rec(lat, lon, 2000.0, None)
-            if fetched is not None:
+            q_low = query.lower()
+            also_low = also.lower() if (also and also != query) else None
+            toks_low = [t.lower() for t in _pkg._significant_tokens(query) if len(t) >= 3][:8]
+            rust_filters = [q_low]
+            if also_low and also_low not in rust_filters:
+                rust_filters.append(also_low)
+            if len(toks_low) >= 2:
+                rust_filters.append("\t".join(toks_low))
+
+            rec_words = ("park", "playground", "beach", "reserve", "garden", "green")
+            want_rec = any(w in q_low for w in rec_words)
+            rec_types = None if want_rec else ()
+
+            for probe_r in (2000.0, 6000.0):
+                fetched = _pkg.overture._pmtiles_fetch_places_and_rec(
+                    lat, lon, probe_r, rec_types, name_filters=rust_filters
+                )
+                if fetched is None:
+                    break
                 places_feats, base_feats = fetched
-                q_low = query.lower()
-                also_low = also.lower() if (also and also != query) else None
-                toks_low = [t.lower() for t in _pkg._significant_tokens(query) if len(t) >= 3][:8]
 
                 def _pm_name_matches(nm: str) -> bool:
                     nl = nm.lower()

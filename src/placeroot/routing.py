@@ -2991,17 +2991,6 @@ def isochrone(
     if extraction_radius > max_radius_m:
         raise RadiusTooLarge(extraction_radius, max_radius_m)
 
-    # For drive isochrones with default variable speeds, starting from city
-    # streets rarely reaches 27 m/s (97 km/h) crow-flies average. Try a tighter
-    # 21.5 m/s circle first; if no reached node comes within 500 m of its rim,
-    # the result is mathematically proven identical to the wider box.
-    adaptive_full_radius: float | None = None
-    if mode == "drive" and const_speed is None and radius_m is None:
-        probe_radius = min(max_seconds * 21.5, max_radius_m)
-        if probe_radius + 1000.0 < extraction_radius:
-            adaptive_full_radius = extraction_radius
-            extraction_radius = probe_radius
-
     from placeroot import pmtiles
 
     excluded_classes = sorted(_excluded_classes_for(mode, ()))
@@ -3009,59 +2998,50 @@ def isochrone(
     dijkstra_speed = 1.0 if bake_time else const_speed
     graph_truncated = False
 
-    while True:
-        pm_iso = pmtiles.isochrone(
+    # Fast path: Rust frontier-driven incremental lazy-tiled Dijkstra over
+    # transportation.pmtiles fetches only the ~20-28% of tiles actually touched
+    # by the expanding travel-time wavefront (100% exact at z=14, 1 call).
+    pm_iso = pmtiles.isochrone(
+        lat,
+        lon,
+        extraction_radius,
+        excluded_classes,
+        mode,
+        config["respects_oneway"],
+        bake_time,
+        max_seconds,
+        dijkstra_speed,
+        max_tiles=400,
+    )
+    if pm_iso is not None:
+        total_nodes, reached_count, max_radius_reached_m, reached_coords = pm_iso
+        if total_nodes == 0:
+            raise NoGraphNearby(lat, lon, extraction_radius, mode=mode)
+    else:
+        graph = _get_or_build_graph(
             lat,
             lon,
             extraction_radius,
-            excluded_classes,
             mode,
-            config["respects_oneway"],
-            bake_time,
-            max_seconds,
-            dijkstra_speed,
-            max_tiles=400,
+            speed_m_s,
+            pad=extraction_radius <= 10_000.0,
         )
-        if pm_iso is not None:
-            total_nodes, reached_coords = pm_iso
-            if total_nodes == 0:
-                raise NoGraphNearby(lat, lon, extraction_radius, mode=mode)
-            reached_count = len(reached_coords)
-            graph_truncated = False
-        else:
-            graph = _get_or_build_graph(
-                lat,
-                lon,
-                extraction_radius,
-                mode,
-                speed_m_s,
-                pad=extraction_radius <= 10_000.0,
-            )
-            if graph.node_count() == 0:
-                raise NoGraphNearby(lat, lon, extraction_radius, mode=mode)
+        if graph.node_count() == 0:
+            raise NoGraphNearby(lat, lon, extraction_radius, mode=mode)
 
-            source = snap_to_graph(graph, lat, lon)
-            if source is None:
-                raise NoGraphNearby(lat, lon, extraction_radius, mode=mode)
+        source = snap_to_graph(graph, lat, lon)
+        if source is None:
+            raise NoGraphNearby(lat, lon, extraction_radius, mode=mode)
 
-            dijkstra_speed_g = 1.0 if graph.weight_is_time else const_speed
-            reached = dijkstra(graph, source, max_seconds, dijkstra_speed_g)
-            reached_coords = [graph.coords[n] for n in reached]  # (lat, lon)
-            reached_count = len(reached)
-            graph_truncated = graph.truncated
-
+        dijkstra_speed_g = 1.0 if graph.weight_is_time else const_speed
+        reached = dijkstra(graph, source, max_seconds, dijkstra_speed_g)
+        reached_coords = [graph.coords[n] for n in reached]  # (lat, lon)
+        reached_count = len(reached)
+        graph_truncated = graph.truncated
         max_radius_reached_m = max(
             (_haversine_m(lat, lon, node_lat, node_lon) for node_lat, node_lon in reached_coords),
             default=0.0,
         )
-        if (
-            adaptive_full_radius is not None
-            and max_radius_reached_m >= extraction_radius - 500.0
-        ):
-            extraction_radius = adaptive_full_radius
-            adaptive_full_radius = None
-            continue
-        break
 
     ring, polygon_method, truncated = _build_polygon(reached_coords, lat, lon, max_radius_reached_m)
     area_km2 = _polygon_area_m2(ring, lat, lon) / 1_000_000.0
@@ -3757,6 +3737,59 @@ def route(
             f"got mode={mode!r}"
         )
     avoid_classes = normalize_avoid(avoid)
+    if not include_path and not include_elevation and prefer is None:
+        if mode not in MODE_CONFIG:
+            raise UnsupportedMode(mode)
+        for value in (from_lat, from_lon, to_lat, to_lon):
+            if not _is_finite_number(value):
+                raise ValueError("from_lat/from_lon/to_lat/to_lon must be finite numbers")
+        config = MODE_CONFIG[mode]
+        max_radius_m = config["max_radius_m"]
+        cap_m = ROUTE_MAX_STRAIGHT_LINE_M[mode]
+        straight_line_m = _haversine_m(from_lat, from_lon, to_lat, to_lon)
+        if straight_line_m > cap_m:
+            raise RouteTooLong(straight_line_m, cap_m)
+        base_radius_m = max(
+            straight_line_m / 2.0 * RADIUS_BUFFER + SNAP_RADIUS_M, ROUTE_MIN_RADIUS_M
+        )
+        if base_radius_m > max_radius_m:
+            raise RouteTooLong(straight_line_m, cap_m)
+        from placeroot import pmtiles
+
+        bake_time = mode == "drive"
+        const_speed = config["default_speed_m_s"]
+        dijkstra_speed = 1.0 if bake_time else const_speed
+        pm_res = pmtiles.route(
+            from_lat,
+            from_lon,
+            to_lat,
+            to_lon,
+            base_radius_m,
+            sorted(_excluded_classes_for(mode, avoid_classes)),
+            mode,
+            config["respects_oneway"],
+            bake_time,
+            dijkstra_speed,
+            max_tiles=400,
+        )
+        if pm_res is not None:
+            duration_s, distance_m = pm_res
+            result = {
+                "distance_m": round(distance_m, 1),
+                "duration_s": round(duration_s, 1),
+                "mode": mode,
+                "from": {"lat": from_lat, "lon": from_lon},
+                "to": {"lat": to_lat, "lon": to_lon},
+            }
+            if avoid_classes:
+                result["avoid"] = list(avoid_classes)
+                if not _graph_cache_avoid_tag(mode, avoid_classes):
+                    result["avoid_note"] = (
+                        f"mode {mode!r} already excludes {list(avoid_classes)}; "
+                        "the route is unchanged by avoid"
+                    )
+            return result
+
     graph, found, meta = _shortest_path(
         from_lat,
         from_lon,

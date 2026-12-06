@@ -1180,9 +1180,13 @@ def _pmtiles_fetch_places_and_rec(
     lon: float,
     radius_m: float,
     rec_types: tuple[str, ...] | list[str] | None,
+    *,
+    name_filters: list[str] | None = None,
+    cat_filters: list[str] | None = None,
 ) -> tuple[list, list] | None:
     """Fetch places (+ active recreation base layers in parallel) via PMTiles, or None."""
-    if radius_m > _PMTILES_MAX_RADIUS_M:
+    max_r = 6500.0 if (name_filters or cat_filters) else _PMTILES_MAX_RADIUS_M
+    if radius_m > max_r:
         return None
     from placeroot import pmtiles
 
@@ -1199,17 +1203,41 @@ def _pmtiles_fetch_places_and_rec(
 
         with ThreadPoolExecutor(max_workers=2) as pool:
             f_places = pool.submit(
-                pmtiles.query, "places", ["place"], lat, lon, radius_m, type_="place"
+                pmtiles.query,
+                "places",
+                ["place"],
+                lat,
+                lon,
+                radius_m,
+                type_="place",
+                name_filters=name_filters,
+                cat_filters=cat_filters,
             )
             f_base = pool.submit(
-                pmtiles.query, "base", rec_layers, lat, lon, radius_m, type_=rec_layers[0]
+                pmtiles.query,
+                "base",
+                rec_layers,
+                lat,
+                lon,
+                radius_m,
+                type_=rec_layers[0],
+                name_filters=name_filters,
             )
             places_feats = f_places.result()
             base_feats = f_base.result()
         if places_feats is None or base_feats is None:
             return None
         return places_feats, base_feats
-    places_feats = pmtiles.query("places", ["place"], lat, lon, radius_m, type_="place")
+    places_feats = pmtiles.query(
+        "places",
+        ["place"],
+        lat,
+        lon,
+        radius_m,
+        type_="place",
+        name_filters=name_filters,
+        cat_filters=cat_filters,
+    )
     if places_feats is None:
         return None
     return places_feats, []
@@ -1258,20 +1286,27 @@ def _pmtiles_find_places(
         else None
     )
 
-    eff_radius = geo.clamp_radius_m(radius_m)
-    fetched = _pmtiles_fetch_places_and_rec(lat, lon, eff_radius, rec_types)
-    if fetched is None:
-        return None
-    places_feats, base_feats = fetched
-
-    from placeroot import pmtiles
-
     cat_slugs = [s for s in (categories or []) if s]
     if not cat_slugs and category:
         cat_slugs = [category]
     cat_needles = [(s.lower(), s) for s in cat_slugs]
     name_needle = name.lower() if name else None
     brand_needle = brand.lower() if brand else None
+
+    eff_radius = geo.clamp_radius_m(radius_m)
+    fetched = _pmtiles_fetch_places_and_rec(
+        lat,
+        lon,
+        eff_radius,
+        rec_types,
+        name_filters=[name_needle] if name_needle else None,
+        cat_filters=[n for n, _ in cat_needles] if cat_needles else None,
+    )
+    if fetched is None:
+        return None
+    places_feats, base_feats = fetched
+
+    from placeroot import pmtiles
 
     def _matches_cat(basic_cat: str | None, primary_cat: str | None, alts: list | None) -> bool:
         if not cat_needles:

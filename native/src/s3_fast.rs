@@ -21,9 +21,9 @@ use tokio::runtime::Runtime;
 
 const SUFFIX_FETCH_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB: covers all Overture footers (520-1950 KiB) in 1 RTT
 const COALESCE_GAP_BYTES: u64 = 128 * 1024; // merge column chunks / row groups within 128 KiB
-const HEDGE_DELAY_MS: u64 = 450; // launch cross-connection hedged retry if an S3 GET stalls > 450ms
-const REQUEST_TIMEOUT_S: u64 = 5;
-const NUM_CLIENTS: usize = 4;
+const HEDGE_DELAY_MS: u64 = 600; // launch cross-connection hedged retry if an S3 GET stalls > 600ms
+const REQUEST_TIMEOUT_S: u64 = 8;
+const NUM_CLIENTS: usize = 6;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 static REQ_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -46,7 +46,7 @@ fn client_pool() -> &'static [Client] {
             .map(|_| {
                 Client::builder()
                     .timeout(Duration::from_secs(REQUEST_TIMEOUT_S))
-                    .connect_timeout(Duration::from_secs(2))
+                    .connect_timeout(Duration::from_secs(4))
                     .tcp_nodelay(true)
                     .pool_max_idle_per_host(16)
                     .build()
@@ -85,7 +85,8 @@ pub(crate) fn sha256_hex16(input: &str) -> String {
 }
 
 /// Issue an HTTP Range GET with cross-connection hedged retry if the primary
-/// stalls past HEDGE_DELAY_MS (450ms), avoiding HTTP/2 TCP head-of-line stalls.
+/// stalls past HEDGE_DELAY_MS (600ms), avoiding HTTP/2 TCP head-of-line stalls
+/// and recovering cleanly from transient proxy/TLS resets without falling back.
 pub(crate) async fn get_range_hedged(
     _client: &Client,
     url: &str,
@@ -123,6 +124,9 @@ pub(crate) async fn get_range_hedged(
     let c1 = &pool[idx % NUM_CLIENTS];
     let c2 = &pool[(idx + 1) % NUM_CLIENTS];
     let c3 = &pool[(idx + 2) % NUM_CLIENTS];
+    let c4 = &pool[(idx + 3) % NUM_CLIENTS];
+    let c5 = &pool[(idx + 4) % NUM_CLIENTS];
+    let c6 = &pool[(idx + 5) % NUM_CLIENTS];
 
     let primary = do_once(c1, url, range_header);
     tokio::pin!(primary);
@@ -145,7 +149,39 @@ pub(crate) async fn get_range_hedged(
     if first_res.is_ok() {
         return first_res;
     }
-    do_once(c3, url, range_header).await
+
+    // Second hedged pair on two fresh TCP/TLS clients.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let r2_a = do_once(c3, url, range_header);
+    let r2_b = do_once(c4, url, range_header);
+    tokio::pin!(r2_a);
+    tokio::pin!(r2_b);
+    let second_res = tokio::select! {
+        res = &mut r2_a => {
+            if res.is_ok() { res } else { r2_b.await }
+        }
+        res = &mut r2_b => {
+            if res.is_ok() { res } else { r2_a.await }
+        }
+    };
+    if second_res.is_ok() {
+        return second_res;
+    }
+
+    // Third hedged pair after a brief backoff to outlast transient proxy/TLS bursts.
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let r3_a = do_once(c5, url, range_header);
+    let r3_b = do_once(c6, url, range_header);
+    tokio::pin!(r3_a);
+    tokio::pin!(r3_b);
+    tokio::select! {
+        res = &mut r3_a => {
+            if res.is_ok() { res } else { r3_b.await }
+        }
+        res = &mut r3_b => {
+            if res.is_ok() { res } else { r3_a.await }
+        }
+    }
 }
 
 fn parse_total_from_content_range(cr: &str) -> Option<u64> {
