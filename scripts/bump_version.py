@@ -77,9 +77,11 @@ _CHIP_TOOL_SPAN = '<span style="color:#8fbf96">{name}</span>'
 # tool surface of an older revision (which can't be imported), while the
 # current surface comes from real MCP introspection. Matches both decorator
 # spellings: `@mcp.tool()` (through v0.5.0) and `@_tool` (the profile-aware
-# registration that replaced it in #182).
+# registration that replaced it in #182). Further decorators may sit between
+# the registration and the def (`@_upstream_errors`); without allowing them,
+# those tools read as absent at the old tag and as "new" in every release.
 _REGISTERED_AT_REV_RE = re.compile(
-    r"@(?:mcp\.tool\(\)|_tool(?:\([^\n]*\))?)\s*\ndef\s+([a-zA-Z0-9_]+)\s*\("
+    r"@(?:mcp\.tool\(\)|_tool(?:\([^\n]*\))?)[ \t]*\n(?:[ \t]*@[^\n]*\n)*def\s+([a-zA-Z0-9_]+)\s*\("
 )
 
 # Shown when a release adds no tools and the caller passed no --highlight.

@@ -8,9 +8,50 @@ fixing behavior is patch.
 
 ## [Unreleased]
 
+## [0.13.0] — 2026-12-06
+
 ### Changed
-- Pinned Overture release bumped `2026-09-23.1` → `2026-10-21.0` (#541), with
-  bundled file manifests, geocode index, and land-cover grid regenerated.
+- Pinned Overture release bumped `2026-09-23.1` → `2026-10-21.0` (#541) →
+  `2026-11-18.0` (#551), with bundled file manifests, geocode index, and
+  land-cover grid regenerated and the superseded sets removed.
+- DuckDB 2.x: the dependency moves from `>=1.5.5,<2` to `>=2.0.1,<3` (#552).
+  List lambdas use `lambda x: expr` instead of the removed arrow syntax (#548).
+- Faster cold and warm queries (#553), for every install:
+  - recreation-layer pruning, with places and recreation fetched in parallel;
+  - routing reads WKB geometry directly, without `LOAD spatial`;
+  - in-memory geocode tables.
+- `resolve_place`: a trailing comma qualifier ("Taj Mahal, Agra") now bounds
+  the search to that city, but only when it names one dominant locality.
+  Region qualifiers ("Springfield, Illinois") and ambiguous city names
+  ("Main St, Springfield") are left alone (#553).
+
+### Added
+- Optional native fast paths (#553). They need `placeroot_native`, built
+  from source, which `uvx placeroot` doesn't install:
+  - PMTiles v3 queries over Overture's official tile archives. They use
+    bundled per-release root directories (`data/pmtiles-roots/`, now built
+    by the `Regenerate release artifacts` workflow).
+  - Rust isochrone and route search. A capped search reports
+    `graph_truncated`, and a route that would exceed the tile cap falls back
+    to the DuckDB path.
+  - A Parquet row-group slicer that writes compact local files for DuckDB.
+
+  These paths are on by default when the extension is installed:
+  `PLACEROOT_PMTILES=0` and `PLACEROOT_FAST_S3=0` turn them off. Their caches
+  count toward `PLACEROOT_CACHE_MAX_MB`.
+- `PLACEROOT_HTTP_CACHE=1`: opt-in persistent HTTP range cache through
+  DuckDB's `cache_httpfs` community extension, if it's installed locally.
+
+### Security
+- `placeroot_native` moves to `parquet` 60, which drops the `thrift` 0.17
+  dependency (GHSA alert: excessive memory allocation on malformed Thrift
+  input) (#554).
+
+### Fixed
+- `scripts/bump_version.py` read tools with stacked decorators (such as
+  `@_upstream_errors`) as absent at the previous tag, so the site's "new in
+  this release" chip listed `compare_areas`, `find_places` and
+  `verify_claims` as new.
 
 ## [0.12.0] — 2026-10-19
 
