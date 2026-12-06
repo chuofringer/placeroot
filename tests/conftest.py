@@ -153,6 +153,7 @@ def offline_data(request, monkeypatch):
         return
     monkeypatch.setenv("PLACEROOT_OVERTURE_RELEASE", release.PINNED_RELEASE)
     monkeypatch.setenv("PLACEROOT_CACHE", "off")
+    monkeypatch.setenv("PLACEROOT_PMTILES", "0")
     overture.set_data_path(str(FIXTURE_PATH))
     # Bare theme override: what divisions.py's admin_lookup (type_="division_area")
     # resolves to, and what every existing divisions test already expects.

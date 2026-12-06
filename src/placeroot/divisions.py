@@ -106,6 +106,37 @@ def admin_lookup(lat: float, lon: float, con=None) -> dict:
     dataset (no way to test containment at all), or UpstreamUnavailable if
     the remote scan (or the one-time spatial extension load) fails.
     """
+    from placeroot import pmtiles
+
+    pm_feats = pmtiles.query(
+        THEME,
+        ["division_area"],
+        lat,
+        lon,
+        0.0,
+        point_in_poly_only=True,
+        type_="division_area",
+    )
+    if pm_feats is not None:
+        # Sort smallest-area first (same contract as DuckDB path below).
+        pm_feats.sort(key=lambda f: f[4])
+        chain, seen = [], set()
+        for _layer, _plat, _plon, _dist, _area, props in pm_feats:
+            id_ = props.get("division_id") or props.get("id")
+            name = pmtiles.primary_name(props)
+            type_ = props.get("subtype")
+            key = id_ if id_ is not None else (name, type_)
+            if key in seen:
+                continue
+            seen.add(key)
+            entry = {"name": name, "type": type_, "id": id_}
+            if props.get("country") is not None:
+                entry["country"] = props["country"]
+            if props.get("region") is not None:
+                entry["region"] = props["region"]
+            chain.append(entry)
+        return {"chain": chain}
+
     _ensure_spatial()
     upstream = overture._upstream_glob(THEME, type_="division_area")
     missing = set(overture.missing_columns(upstream, REQUIRED_COLUMNS))

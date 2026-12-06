@@ -794,12 +794,47 @@ def division_polygons_max_bytes() -> float:
     return mb * 1024 * 1024
 
 
+_AUX_EVICT_SUBDIRS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("pmtiles", ("*.mvt", "*.bin")),
+    ("rg_slices", ("*.parquet",)),
+    ("footers", ("*.meta",)),
+    ("pmtiles-roots", ("*.pmroot",)),
+)
+_AUX_EVICT_INTERVAL_S = 30.0
+_aux_evict_lock = threading.Lock()
+_last_aux_evict_ts: dict[str, float] = {}
+
+
 def _list_class(root: Path, kind: str) -> list[Path]:
     """Every evictable file of `kind` under root (the full walk)."""
     if kind == _TILES:
-        return [f for f in root.rglob("*.parquet") if f.name.startswith("tile_")]
+        files = [f for f in root.rglob("*.parquet") if f.name.startswith("tile_")]
+        for sub, patterns in _AUX_EVICT_SUBDIRS:
+            d = root / sub
+            if d.exists():
+                for pat in patterns:
+                    files.extend(d.rglob(pat))
+        return files
     d = root / DIVISION_POLYGONS_SUBDIR
     return list(d.rglob("*.bin")) if d.exists() else []
+
+
+def note_auxiliary_cache_activity(*, force: bool = False) -> None:
+    """Enforce PLACEROOT_CACHE_MAX_MB after native writes to pmtiles/rg_slices/footers.
+
+    Throttled per cache root to at most once every _AUX_EVICT_INTERVAL_S seconds
+    unless force=True, keeping hot queries free of directory-walk overhead.
+    """
+    if not enabled():
+        return
+    root_key = str(cache_dir())
+    now = time.monotonic()
+    with _aux_evict_lock:
+        last = _last_aux_evict_ts.get(root_key, 0.0)
+        if not force and (now - last) < _AUX_EVICT_INTERVAL_S:
+            return
+        _last_aux_evict_ts[root_key] = now
+    _evict_class(_TILES, max_bytes(), rescan=True)
 
 
 def _note_written(kind: str, path: Path) -> None:
@@ -1229,6 +1264,16 @@ def source_sql(
             return f"read_parquet([{joined}])"
     if not upstream_fallback:
         return None
+    # Native Rust HTTP/2 coalesced row-group slicer (fast_s3.py): when the
+    # optional placeroot_native extension is installed and caching is enabled,
+    # pull only the intersecting row groups over HTTP/2 into local sparse
+    # Parquet files so DuckDB reads locally instead of paying S3 RTTs.
+    if enabled():
+        from placeroot import fast_s3
+
+        sliced = fast_s3.sparse_source_sql(theme, upstream_glob, bbox, str(cache_dir()))
+        if sliced is not None:
+            return sliced
     # Bundled release manifest (manifest.py): a bbox-bounded direct scan can
     # read just the files whose extent intersects the box, skipping the
     # per-file footer pass over the whole theme. None -> plain glob.

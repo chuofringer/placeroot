@@ -156,7 +156,7 @@ def _extract_city_hint(query: str) -> tuple[str, str | None, tuple[float, float]
         if len(tokens) <= n:
             continue
         tail = " ".join(tokens[-n:])
-        head = " ".join(tokens[:-n]).strip()
+        head = " ".join(tokens[:-n]).strip(" ,;")
         if not head:
             continue
         if tail.lower().strip(".,") in _pkg._GENERIC_PLACE_WORDS:

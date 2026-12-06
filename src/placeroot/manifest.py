@@ -82,13 +82,10 @@ def bundled_columns(upstream_glob: str) -> frozenset | None:
     return frozenset(manifest["columns"])
 
 
-def pruned_source_sql(
+def pruned_urls(
     upstream_glob: str, bbox: tuple[float, float, float, float] | None
-) -> str | None:
-    """read_parquet([...intersecting files...]) SQL for glob+bbox, or None.
-
-    None means "no manifest applies — use the glob"; it is never an error.
-    """
+) -> list[str] | None:
+    """List of intersecting public-bucket Parquet URLs for glob+bbox, or None."""
     if bbox is None:
         return None
     xmin, ymin, xmax, ymax = (float(v) for v in bbox)
@@ -116,7 +113,6 @@ def pruned_source_sql(
         # Nothing pruned (or nothing left): the glob is simpler and, for the
         # empty case, keeps the manifest out of the correctness story.
         return None
-    joined = ", ".join("'" + p + "'" for p in keep)
     logger.debug(
         "manifest pruned %s to %d of %d files for bbox %s",
         upstream_glob,
@@ -124,4 +120,18 @@ def pruned_source_sql(
         len(manifest["files"]),
         bbox,
     )
+    return keep
+
+
+def pruned_source_sql(
+    upstream_glob: str, bbox: tuple[float, float, float, float] | None
+) -> str | None:
+    """read_parquet([...intersecting files...]) SQL for glob+bbox, or None.
+
+    None means "no manifest applies — use the glob"; it is never an error.
+    """
+    keep = pruned_urls(upstream_glob, bbox)
+    if keep is None:
+        return None
+    joined = ", ".join("'" + p + "'" for p in keep)
     return f"read_parquet([{joined}], hive_partitioning=1)"

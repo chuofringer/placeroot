@@ -75,9 +75,12 @@ def _query_divisions_from_local(
     if country_code:
         params["country_code"] = country_code
     near_filter = _pkg._near_filter_sql(near, "lat", "lon", params)
+    from placeroot.geocode import _index as _geo_index
+
+    table_from = _geo_index._mem_table_sql(table_path, "div")
     sql = f"""
         SELECT id, name, subtype, country, region, lat, lon, admin_chain, population
-        FROM read_parquet('{table_path}')
+        FROM {table_from}
         WHERE {name_match_expr} ILIKE $pattern ESCAPE '\\'
         {region_filter}
         {near_filter}
@@ -234,11 +237,15 @@ def _query_alt_names(
     region_filter = " ".join(filters)
     near_filter = _pkg._near_filter_sql(near, "d.lat", "d.lon", params)
     match_order = _pkg._match_tier_order_sql("a.alt_name")
+    from placeroot.geocode import _index as _geo_index
+
+    alt_from = _geo_index._mem_table_sql(alt_table, "alt")
+    table_from = _geo_index._mem_table_sql(table_path, "div")
     sql = f"""
         SELECT d.id, d.name, d.subtype, d.country, d.region, d.lat, d.lon,
                d.admin_chain, d.population, a.alt_name, a.alt_display
-        FROM read_parquet('{alt_table}') a
-        JOIN read_parquet('{table_path}') d ON d.id = a.id
+        FROM {alt_from} a
+        JOIN {table_from} d ON d.id = a.id
         WHERE a.alt_name ILIKE $pattern ESCAPE '\\'
         {region_filter}
         {near_filter}
@@ -497,10 +504,13 @@ def _query_divisions_fuzzy(
         params["country_code"] = country_code
     region_filter = " ".join(filters)
     near_filter = _pkg._near_filter_sql(near, "lat", "lon", params)
+    from placeroot.geocode import _index as _geo_index
+
+    table_from = _geo_index._mem_table_sql(table_path, "div")
     sql = f"""
         SELECT id, name, subtype, country, region, lat, lon, admin_chain, population,
                jaro_winkler_similarity({_FOLDED_NAME_SQL}, $folded) AS similarity
-        FROM read_parquet('{table_path}')
+        FROM {table_from}
         WHERE jaro_winkler_similarity({_FOLDED_NAME_SQL}, $folded)
               >= {_pkg._FUZZY_SIMILARITY_THRESHOLD}
         {region_filter}

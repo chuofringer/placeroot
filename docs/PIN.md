@@ -18,7 +18,7 @@ automation here can open an issue, never a PR).
 ## 0. Or let Actions do steps 1 and 2a
 
 The `Regenerate release artifacts` workflow (`.github/workflows/regenerate-artifacts.yml`,
-`workflow_dispatch`, input `release`) runs the bump and all three artifact
+`workflow_dispatch`, input `release`) runs the bump and all four artifact
 builds where the bucket and DuckDB's extension host are reachable, deletes
 the superseded release's sets, and pushes the result to `pin-<release>`.
 Open the PR from that branch and finish steps 2a's test literals, 2c and 3
@@ -52,27 +52,29 @@ two are why `scripts/bump_pin.py` doesn't attempt a blind find-and-replace
 
 ### a. Generated artifacts keyed by release name — regenerate, don't edit
 
-Three bundled artifact sets accelerate cold queries, each keyed by release
-and read independently by `release.bundled_artifact_release()`:
+Four bundled artifact sets accelerate cold queries, each keyed by release
+(the first three are checked by `release.bundled_artifact_release()`, and
+the fourth accelerates optional native PMTiles queries):
 
 | Set | Path | Regenerate with |
 |---|---|---|
 | File manifests (bbox pruning) | `src/placeroot/data/manifests/<release>/` | `uv run python scripts/build_release_manifest.py` |
 | Geocode index | `src/placeroot/data/geocode-index/<release>/` | `uv run python scripts/build_geocode_index.py` |
 | Land-cover grid | `src/placeroot/data/land-cover-grid/<release>.parquet` | `uv run python scripts/build_land_cover_grid.py` |
+| PMTiles roots (optional native) | `src/placeroot/data/pmtiles-roots/<release>/` | `uv run python scripts/build_pmtiles_roots.py` |
 
 Each writes a *new*, release-named directory or file — it does not rewrite
-the old one in place. **Delete the superseded release's three sets in the
+the old one in place. **Delete the superseded release's four sets in the
 same PR** once the new ones are committed. Keeping them is functionally
 harmless (`bundled_artifact_release()` takes the newest release present in
-*all three* sets, so a partial regeneration is safely ignored rather than
+the first three sets, so a partial regeneration is safely ignored rather than
 silently claimed) but it doubles `site/placeroot.mcpb`, and Cloudflare
 Pages refuses any file over 25 MiB — which fails the *site deploy*, not
 the test suite or the release job, so it surfaces only after the release
 is tagged. 0.9.8 shipped with the bundle at 42.8 MiB and the site stuck on
 the previous version until the old artifacts were pruned;
 `tests/test_mcpb_bundle.py::test_site_bundle_fits_the_pages_file_limit`
-now catches it before merge. Run all three in the same PR as the pin bump:
+now catches it before merge. Run all four in the same PR as the pin bump:
 `resolve_release()`'s `_resolved()` logic (see its docstring) prefers a
 *current* artifact release over a newer bare pin, so doing only some of them
 just means the deployment stays on the old release a while longer — annoying,

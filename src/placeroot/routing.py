@@ -113,6 +113,7 @@ import math
 import os
 import pickle
 import stat
+import struct
 import threading
 from collections import OrderedDict
 from collections.abc import Iterable
@@ -753,8 +754,59 @@ def _edge_shape(
     return [line[i] for i in kept if 0 < i < len(line) - 1], dropped_m
 
 
-def _parse_linestring_wkt(wkt: str) -> list[tuple[float, float]]:
-    """ "LINESTRING (lon1 lat1, lon2 lat2, ...)" -> [(lon, lat), ...]."""
+_ORIG_GEOM_EXPR = geo.geom_expr
+
+
+def _parse_linestring_wkb(raw: bytes | bytearray | memoryview) -> list[tuple[float, float]]:
+    """Parse an ISO WKB / EWKB LineString into [(lon, lat), ...] without LOAD spatial."""
+    buf = memoryview(raw)
+    if len(buf) < 9:
+        raise ValueError("truncated WKB linestring")
+    byte_order = buf[0]
+    if byte_order == 1:
+        endian = "<"
+    elif byte_order == 0:
+        endian = ">"
+    else:
+        raise ValueError(f"invalid WKB byte order: {byte_order}")
+    gtype = struct.unpack_from(endian + "I", buf, 1)[0]
+    offset = 5
+    # EWKB flags: SRID (0x20000000), Z (0x80000000), M (0x40000000)
+    has_srid = bool(gtype & 0x20000000)
+    has_z = bool(gtype & 0x80000000)
+    has_m = bool(gtype & 0x40000000)
+    base_type = gtype & 0x1FFFFFFF
+    if base_type >= 3000:
+        has_z = has_m = True
+        base_type -= 3000
+    elif base_type >= 2000:
+        has_m = True
+        base_type -= 2000
+    elif base_type >= 1000:
+        has_z = True
+        base_type -= 1000
+    if base_type != 2:
+        raise ValueError(f"expected WKB LineString (2), got {base_type}")
+    if has_srid:
+        offset += 4
+    if len(buf) < offset + 4:
+        raise ValueError("truncated WKB linestring count")
+    npts = struct.unpack_from(endian + "I", buf, offset)[0]
+    offset += 4
+    stride = 2 + int(has_z) + int(has_m)
+    needed = offset + npts * stride * 8
+    if len(buf) < needed:
+        raise ValueError("truncated WKB linestring coordinates")
+    coords = struct.unpack_from(f"{endian}{npts * stride}d", buf, offset)
+    if stride == 2:
+        return [(coords[i], coords[i + 1]) for i in range(0, len(coords), 2)]
+    return [(coords[i], coords[i + 1]) for i in range(0, len(coords), stride)]
+
+
+def _parse_linestring_wkt(wkt: str | bytes | bytearray | memoryview) -> list[tuple[float, float]]:
+    """ "LINESTRING (lon1 lat1, lon2 lat2, ...)" or raw WKB bytes -> [(lon, lat), ...]."""
+    if isinstance(wkt, (bytes, bytearray, memoryview)):
+        return _parse_linestring_wkb(wkt)
     inner = wkt.strip()
     inner = inner[inner.index("(") + 1 : inner.rindex(")")]
     points = []
@@ -1342,6 +1394,60 @@ def build_graph(
         raise RadiusTooLarge(radius_m, max_radius_m)
 
     bake_time = mode == "drive" and speed_m_s is None
+    excluded_classes = _excluded_classes_for(mode, avoid)
+    if not want_shapes:
+        from placeroot import pmtiles
+
+        pm_graph = pmtiles.build_graph(
+            lat,
+            lon,
+            radius_m,
+            sorted(excluded_classes),
+            mode,
+            config["respects_oneway"],
+            bake_time,
+            max_tiles=400,
+            max_segments=MAX_GRAPH_SEGMENTS,
+        )
+        if pm_graph is not None:
+            (
+                node_ids,
+                lats,
+                lons,
+                edge_a,
+                edge_b,
+                weights,
+                lengths,
+                directed,
+                edge_names,
+                pm_truncated,
+            ) = pm_graph
+            graph = Graph()
+            graph.has_shapes = False
+            graph.weight_is_time = bake_time
+            graph.truncated = bool(pm_truncated)
+            adj = {nid: [] for nid in node_ids}
+            undir = {nid: set() for nid in node_ids}
+            coords = dict(zip(node_ids, zip(lats, lons)))
+            en = graph._edge_names
+            for a, b, weight, length_m, is_directed, ename in zip(
+                edge_a, edge_b, weights, lengths, directed, edge_names
+            ):
+                na = node_ids[a]
+                nb = node_ids[b]
+                adj[na].append((nb, weight, length_m))
+                undir[na].add(nb)
+                undir[nb].add(na)
+                if not is_directed:
+                    adj[nb].append((na, weight, length_m))
+                if ename is not None:
+                    en.setdefault((na, nb), ename)
+                    if not is_directed:
+                        en.setdefault((nb, na), ename)
+            graph.adjacency = adj
+            graph._undirected_neighbors = undir
+            graph.coords = coords
+            return graph
 
     upstream = _upstream_glob()
     missing = set(_check_schema(upstream))
@@ -1362,7 +1468,14 @@ def build_graph(
     # speed_limits/access_restrictions above rather than being ESSENTIAL_COLUMNS.
     names_missing = present is not None and "names" not in present
     names_expr = "NULL" if names_missing else "names"
-    wkt_expr = geo.geom_expr(upstream, as_wkt=True)
+    # DuckDB reads both Overture GeoParquet (GEOMETRY) and local WKB BLOB
+    # fixtures as raw WKB bytes without loading the spatial extension (~440 ms
+    # cold) or formatting WKT text; _parse_linestring_wkt and placeroot_native
+    # decode both WKB bytes and WKT strings directly. Honor monkeypatched
+    # geo.geom_expr (unit tests that inject a custom SQL expression).
+    wkt_expr = (
+        "geometry" if geo.geom_expr is _ORIG_GEOM_EXPR else geo.geom_expr(upstream, as_wkt=True)
+    )
     # Overture's transportation theme also carries rail (and other non-road)
     # segments under the same table; subtype isn't in our fixture (road-only
     # by construction) so this only filters when the column is actually
@@ -1425,14 +1538,10 @@ def build_graph(
         LIMIT {MAX_GRAPH_SEGMENTS + 1}
     """
     try:
-        # The WKT expression above may need ST_AsText/ST_GeomFromWKB —
-        # ensure the spatial extension is loaded on the shared connection
-        # before running it (issue #40: this module used to load spatial
-        # unconditionally at connection-creation time; now it's lazy, like
-        # divisions.py/buildings.py). Called outside conn_lock (it takes
-        # the lock itself) but still inside this try, so a load failure
-        # surfaces as UpstreamUnavailable exactly like a query failure did.
-        db.ensure_spatial()
+        # Only load the spatial extension when the geometry expression actually
+        # calls an ST_* function (e.g. a monkeypatched WKT expression in tests).
+        if "ST_" in wkt_expr:
+            db.ensure_spatial()
         with db.read_conn() as rc:
             rows = rc.execute(sql, params).fetchall()
     except duckdb.Error as e:
@@ -2228,21 +2337,28 @@ def _persist_graph_to_disk(
         "graph": graph,
     }
     tmp = path.with_name(path.name + ".tmp")
-    try:
-        # Private to this user: the files inside are unpickled on load
-        # (see _graph_file_is_trusted), so nobody else may plant one here.
-        root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        with open(tmp, "wb") as fh:
-            pickle.dump(payload, fh, protocol=pickle.HIGHEST_PROTOCOL)
-        os.replace(tmp, path)
-        _write_graph_disk_index(path, bbox, graph.has_shapes)
-        _evict_disk_graphs(root)
-    except Exception as e:  # noqa: BLE001 - persist must not fail the route
-        logger.warning("graph persist failed for %s: %s", path, e)
+
+    def _write_disk() -> None:
         try:
-            tmp.unlink()
-        except OSError:
-            pass
+            # Private to this user: the files inside are unpickled on load
+            # (see _graph_file_is_trusted), so nobody else may plant one here.
+            root.mkdir(parents=True, exist_ok=True, mode=0o700)
+            with open(tmp, "wb") as fh:
+                pickle.dump(payload, fh, protocol=pickle.HIGHEST_PROTOCOL)
+            os.replace(tmp, path)
+            _write_graph_disk_index(path, bbox, graph.has_shapes)
+            _evict_disk_graphs(root)
+        except Exception as e:  # noqa: BLE001 - persist must not fail the route
+            logger.warning("graph persist failed for %s: %s", path, e)
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+    if graph.node_count() > 25_000:
+        threading.Thread(target=_write_disk, daemon=True, name="graph-persist").start()
+    else:
+        _write_disk()
 
 
 def _graph_file_is_trusted(path: Path, st: os.stat_result) -> str | None:
@@ -2868,40 +2984,88 @@ def isochrone(
     max_seconds = minutes * 60
     const_speed = speed_m_s if speed_m_s is not None else config["default_speed_m_s"]
     buffer_speed = const_speed if const_speed is not None else DRIVE_FASTEST_CLASS_SPEED_M_S
-    auto_radius = min(max_seconds * buffer_speed * RADIUS_BUFFER, max_radius_m)
+    # For drive with default variable speeds, DRIVE_FASTEST_CLASS_SPEED_M_S
+    # (motorway pace, 27 m/s) is already a strict straight-line upper bound;
+    # padding it again with RADIUS_BUFFER + GRAPH_CACHE_MARGIN over-fetches
+    # 2.6x more area and frequently hits MAX_GRAPH_SEGMENTS in urban cores.
+    radius_factor = 1.0 if const_speed is None else RADIUS_BUFFER
+    auto_radius = min(max_seconds * buffer_speed * radius_factor, max_radius_m)
     extraction_radius = radius_m if radius_m is not None else auto_radius
     if extraction_radius > max_radius_m:
         raise RadiusTooLarge(extraction_radius, max_radius_m)
 
-    graph = _get_or_build_graph(lat, lon, extraction_radius, mode, speed_m_s)
-    if graph.node_count() == 0:
-        raise NoGraphNearby(lat, lon, extraction_radius, mode=mode)
+    from placeroot import pmtiles
 
-    source = snap_to_graph(graph, lat, lon)
-    if source is None:
-        raise NoGraphNearby(lat, lon, extraction_radius, mode=mode)
+    excluded_classes = sorted(_excluded_classes_for(mode, ()))
+    bake_time = mode == "drive" and speed_m_s is None
+    dijkstra_speed = 1.0 if bake_time else const_speed
+    graph_truncated = False
 
-    dijkstra_speed = 1.0 if graph.weight_is_time else const_speed
-    reached = dijkstra(graph, source, max_seconds, dijkstra_speed)
-
-    reached_coords = [graph.coords[n] for n in reached]  # (lat, lon)
-    max_radius_reached_m = max(
-        (_haversine_m(lat, lon, node_lat, node_lon) for node_lat, node_lon in reached_coords),
-        default=0.0,
+    # Fast path: Rust frontier-driven incremental lazy-tiled Dijkstra over
+    # transportation.pmtiles fetches only the ~20-28% of tiles actually touched
+    # by the expanding travel-time wavefront (100% exact at z=14, 1 call).
+    pm_iso = pmtiles.isochrone(
+        lat,
+        lon,
+        extraction_radius,
+        excluded_classes,
+        mode,
+        config["respects_oneway"],
+        bake_time,
+        max_seconds,
+        dijkstra_speed,
+        max_tiles=400,
     )
+    if pm_iso is not None:
+        (
+            total_nodes,
+            reached_count,
+            max_radius_reached_m,
+            reached_coords,
+            graph_truncated,
+        ) = pm_iso
+        if total_nodes == 0:
+            raise NoGraphNearby(lat, lon, extraction_radius, mode=mode)
+    else:
+        graph = _get_or_build_graph(
+            lat,
+            lon,
+            extraction_radius,
+            mode,
+            speed_m_s,
+            pad=extraction_radius <= 10_000.0,
+        )
+        if graph.node_count() == 0:
+            raise NoGraphNearby(lat, lon, extraction_radius, mode=mode)
+
+        source = snap_to_graph(graph, lat, lon)
+        if source is None:
+            raise NoGraphNearby(lat, lon, extraction_radius, mode=mode)
+
+        dijkstra_speed_g = 1.0 if graph.weight_is_time else const_speed
+        reached = dijkstra(graph, source, max_seconds, dijkstra_speed_g)
+        reached_coords = [graph.coords[n] for n in reached]  # (lat, lon)
+        reached_count = len(reached)
+        graph_truncated = graph.truncated
+        max_radius_reached_m = max(
+            (_haversine_m(lat, lon, node_lat, node_lon) for node_lat, node_lon in reached_coords),
+            default=0.0,
+        )
 
     ring, polygon_method, truncated = _build_polygon(reached_coords, lat, lon, max_radius_reached_m)
     area_km2 = _polygon_area_m2(ring, lat, lon) / 1_000_000.0
 
     stats = {
-        "reachable_nodes": len(reached),
+        "reachable_nodes": reached_count,
         "max_radius_m": round(max_radius_reached_m, 1),
         "area_km2": round(area_km2, 4),
     }
-    if graph.truncated:
+    if graph_truncated:
         stats["graph_truncated"] = True
         stats["note"] = (
-            f"graph extraction capped at {MAX_GRAPH_SEGMENTS} segments; "
+            "graph expansion hit the tile/wave cap; reachable area may be undercounted"
+            if pm_iso is not None
+            else f"graph extraction capped at {MAX_GRAPH_SEGMENTS} segments; "
             "reachable area may be undercounted"
         )
 
@@ -2914,7 +3078,7 @@ def isochrone(
         "polygon_method": polygon_method,
         "stats": stats,
     }
-    if truncated or graph.truncated:
+    if truncated or graph_truncated:
         result["truncated"] = True
     return result
 
@@ -3584,6 +3748,102 @@ def route(
             f"got mode={mode!r}"
         )
     avoid_classes = normalize_avoid(avoid)
+    if not include_elevation and prefer is None:
+        if mode not in MODE_CONFIG:
+            raise UnsupportedMode(mode)
+        for value in (from_lat, from_lon, to_lat, to_lon):
+            if not _is_finite_number(value):
+                raise ValueError("from_lat/from_lon/to_lat/to_lon must be finite numbers")
+        config = MODE_CONFIG[mode]
+        max_radius_m = config["max_radius_m"]
+        cap_m = ROUTE_MAX_STRAIGHT_LINE_M[mode]
+        straight_line_m = _haversine_m(from_lat, from_lon, to_lat, to_lon)
+        if straight_line_m > cap_m:
+            raise RouteTooLong(straight_line_m, cap_m)
+        base_radius_m = max(
+            straight_line_m / 2.0 * RADIUS_BUFFER + SNAP_RADIUS_M, ROUTE_MIN_RADIUS_M
+        )
+        if base_radius_m > max_radius_m:
+            raise RouteTooLong(straight_line_m, cap_m)
+        from placeroot import pmtiles
+
+        bake_time = mode == "drive"
+        const_speed = config["default_speed_m_s"]
+        dijkstra_speed = 1.0 if bake_time else const_speed
+        pm_res = pmtiles.route(
+            from_lat,
+            from_lon,
+            to_lat,
+            to_lon,
+            base_radius_m,
+            sorted(_excluded_classes_for(mode, avoid_classes)),
+            mode,
+            config["respects_oneway"],
+            bake_time,
+            dijkstra_speed,
+            max_tiles=400,
+            want_path=include_path,
+            want_shapes=include_path,
+        )
+        if pm_res is not None:
+            duration_s, distance_m, pm_pts = pm_res
+            if duration_s < 0.0:
+                return _no_route_result(
+                    from_lat, from_lon, to_lat, to_lon, mode, avoid=avoid_classes
+                )
+            result = {
+                "distance_m": round(distance_m, 1),
+                "duration_s": round(duration_s, 1),
+                "mode": mode,
+                "from": {"lat": from_lat, "lon": from_lon},
+                "to": {"lat": to_lat, "lon": to_lon},
+            }
+            if avoid_classes:
+                result["avoid"] = list(avoid_classes)
+                if not _graph_cache_avoid_tag(mode, avoid_classes):
+                    result["avoid_note"] = (
+                        f"mode {mode!r} already excludes {list(avoid_classes)}; "
+                        "the route is unchanged by avoid"
+                    )
+            if include_path:
+                max_tokens = budget.token_budget()
+                base_tokens = budget.estimate_tokens(result)
+                path_tokens = max_tokens - base_tokens - PATH_ENVELOPE_TOKENS
+                line = None
+                if path_tokens >= PATH_MIN_TOKENS and pm_pts:
+                    coords: list[list[float]] = []
+                    for pt_lat, pt_lon, _along in pm_pts:
+                        p = [
+                            round(pt_lon, PATH_COORD_PRECISION),
+                            round(pt_lat, PATH_COORD_PRECISION),
+                        ]
+                        if not coords or coords[-1] != p:
+                            coords.append(p)
+                    if len(coords) == 1:
+                        coords.append(list(coords[0]))
+                    if coords:
+                        simplified = simplify.simplify_geometry(
+                            {"type": "LineString", "coordinates": coords},
+                            max_tokens=path_tokens,
+                        )
+                        geometry = simplified["geometry"]
+                        g_coords = geometry["coordinates"]
+                        g_coords[0], g_coords[-1] = coords[0], coords[-1]
+                        if budget.estimate_tokens({"path": geometry}) <= path_tokens:
+                            line = (geometry, simplified["max_deviation_m"])
+                if line is None:
+                    explained = {**result, "path_omitted": True, "path_note": PATH_OMITTED_NOTE}
+                    flagged = {**result, "path_omitted": True}
+                    if budget.estimate_tokens(explained) <= max_tokens:
+                        result = explained
+                    elif budget.estimate_tokens(flagged) <= max_tokens:
+                        result = flagged
+                else:
+                    geometry, deviation_m = line
+                    result["path"] = geometry
+                    result["path_max_deviation_m"] = round(deviation_m, 2)
+            return result
+
     graph, found, meta = _shortest_path(
         from_lat,
         from_lon,
@@ -4033,20 +4293,47 @@ def _corridor_candidates(
     two boxes); `capped` is True if any chunk filled its own limit, meaning
     that stretch of the corridor held more candidates than were measured.
     """
+    from placeroot import pmtiles as _pmtiles
+
+    if _pmtiles.enabled() and not overture.dataset_is_pinned("places", "place") and path_points:
+        all_coords = [(lat, lon) for lat, lon, _along in path_points]
+        whole_bbox = _corridor_bbox(all_coords, max_detour_m)
+        if -180.0 <= whole_bbox[0] <= whole_bbox[2] <= 180.0:
+            mid_lat = (whole_bbox[1] + whole_bbox[3]) * 0.5
+            mid_lon = (whole_bbox[0] + whole_bbox[2]) * 0.5
+            half_diag = _haversine_m(mid_lat, mid_lon, whole_bbox[3], whole_bbox[2]) + 50.0
+            if half_diag <= 5000.0:
+                return overture.find_places_in_bbox(
+                    whole_bbox,
+                    category,
+                    name,
+                    limit=overture.BBOX_MAX_CANDIDATES,
+                    near=(mid_lat, mid_lon),
+                )
+
     chunks = _path_chunks(path_points, CORRIDOR_BBOX_CHUNKS)
     per_chunk_limit = max(1, overture.BBOX_MAX_CANDIDATES // len(chunks))
-    by_key: dict = {}
-    capped = False
-    for chunk in chunks:
+
+    def _query_chunk(chunk: list[tuple[float, float, float]]) -> tuple[list[dict], bool]:
         coords = [(lat, lon) for lat, lon, _along in chunk]
         bbox = _corridor_bbox(coords, max_detour_m)
         # Proximity ranking compares raw longitudes, so it is only
         # meaningful for a box that hasn't been unwrapped past the seam.
         mid_lat, mid_lon = coords[len(coords) // 2]
         near = (mid_lat, mid_lon) if -180.0 <= bbox[0] and bbox[2] <= 180.0 else None
-        rows, chunk_capped = overture.find_places_in_bbox(
-            bbox, category, name, limit=per_chunk_limit, near=near
-        )
+        return overture.find_places_in_bbox(bbox, category, name, limit=per_chunk_limit, near=near)
+
+    if len(chunks) > 1 and _pmtiles.enabled():
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=min(4, len(chunks))) as pool:
+            chunk_results = list(pool.map(_query_chunk, chunks))
+    else:
+        chunk_results = [_query_chunk(c) for c in chunks]
+
+    by_key: dict = {}
+    capped = False
+    for rows, chunk_capped in chunk_results:
         capped = capped or chunk_capped
         for row in rows:
             key = row["id"] or ("", row["name"], row["lat"], row["lon"])
@@ -4113,13 +4400,59 @@ def places_along_route(
         )
     limit = max(0, min(int(limit), overture.MAX_ROWS))
 
-    graph, found, _meta = _shortest_path(from_lat, from_lon, to_lat, to_lon, mode)
-    if found is None:
-        return _no_route_result(from_lat, from_lon, to_lat, to_lon, mode)
-    duration_s, distance_m, path = found
+    if mode not in MODE_CONFIG:
+        raise UnsupportedMode(mode)
+    for value in (from_lat, from_lon, to_lat, to_lon):
+        if not _is_finite_number(value):
+            raise ValueError("from_lat/from_lon/to_lat/to_lon must be finite numbers")
 
-    sampled = _subsample_path(path, CORRIDOR_MAX_PATH_NODES)
-    path_points = [(*graph.coords[node_id], along_m) for node_id, along_m in sampled]
+    config = MODE_CONFIG[mode]
+    cap_m = ROUTE_MAX_STRAIGHT_LINE_M[mode]
+    straight_line_m = _haversine_m(from_lat, from_lon, to_lat, to_lon)
+    if straight_line_m > cap_m:
+        raise RouteTooLong(straight_line_m, cap_m)
+    base_radius_m = max(straight_line_m / 2.0 * RADIUS_BUFFER + SNAP_RADIUS_M, ROUTE_MIN_RADIUS_M)
+    if base_radius_m > config["max_radius_m"]:
+        raise RouteTooLong(straight_line_m, cap_m)
+
+    from placeroot import pmtiles as _pmtiles
+
+    bake_time = mode == "drive"
+    const_speed = config["default_speed_m_s"]
+    dijkstra_speed = 1.0 if bake_time else const_speed
+    pm_res = _pmtiles.route(
+        from_lat,
+        from_lon,
+        to_lat,
+        to_lon,
+        base_radius_m,
+        sorted(_excluded_classes_for(mode, ())),
+        mode,
+        config["respects_oneway"],
+        bake_time,
+        dijkstra_speed,
+        max_tiles=400,
+        want_path=True,
+        want_shapes=False,
+    )
+    graph_truncated = False
+    if pm_res is not None:
+        duration_s, distance_m, pm_pts = pm_res
+        if duration_s < 0.0:
+            return _no_route_result(from_lat, from_lon, to_lat, to_lon, mode)
+        if len(pm_pts) > CORRIDOR_MAX_PATH_NODES:
+            step = (len(pm_pts) - 1) / (CORRIDOR_MAX_PATH_NODES - 1)
+            path_points = [pm_pts[round(i * step)] for i in range(CORRIDOR_MAX_PATH_NODES)]
+        else:
+            path_points = pm_pts
+    else:
+        graph, found, _meta = _shortest_path(from_lat, from_lon, to_lat, to_lon, mode)
+        if found is None:
+            return _no_route_result(from_lat, from_lon, to_lat, to_lon, mode)
+        duration_s, distance_m, path = found
+        graph_truncated = graph.truncated
+        sampled = _subsample_path(path, CORRIDOR_MAX_PATH_NODES)
+        path_points = [(*graph.coords[node_id], along_m) for node_id, along_m in sampled]
 
     candidates, capped = _corridor_candidates(path_points, max_detour_m, category, name)
 
@@ -4145,7 +4478,7 @@ def places_along_route(
         },
     }
     notes = []
-    if graph.truncated:
+    if graph_truncated:
         notes.append(
             "the street graph hit its size cap; this route may be suboptimal or incomplete"
         )

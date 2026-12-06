@@ -247,6 +247,20 @@ def _configure(con: duckdb.DuckDBPyConnection) -> duckdb.DuckDBPyConnection:
         con.execute("SET http_retry_backoff=2;")
     except duckdb.Error as e:
         logger.warning("Could not set httpfs timeout/retry options: %s", e)
+    # Opt-in persistent HTTP range cache across process restarts when the
+    # DuckDB community `cache_httpfs` extension is installed locally
+    # (LOAD only, never downloads on air-gapped hosts).
+    if os.environ.get("PLACEROOT_CACHE", "").strip().lower() != "off" and os.environ.get(
+        "PLACEROOT_HTTP_CACHE", "0"
+    ).strip().lower() in ("1", "true", "on", "yes"):
+        try:
+            con.execute("LOAD cache_httpfs;")
+            http_cache_dir = os.path.join(_cache_dir(), "http_range_cache")
+            os.makedirs(http_cache_dir, exist_ok=True)
+            con.execute("SET cache_httpfs_type='on_disk';")
+            con.execute(f"SET cache_httpfs_cache_directory={_sql_str(http_cache_dir)};")
+        except (duckdb.Error, OSError) as e:
+            logger.debug("cache_httpfs not active: %s", e)
     return con
 
 

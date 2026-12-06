@@ -447,16 +447,64 @@ def water_near(
     dataset, or UpstreamUnavailable if the remote scan (or the one-time
     spatial extension load) fails.
     """
-    _ensure_spatial()
     # Floor of 1, not 0 — infrastructure.py's reasoning: in_range_count
     # rides a window function over the returned rows, so LIMIT 0 would
     # report zero rows *and* zero in range with water all around.
     limit = max(1, min(int(limit), MAX_ROWS))
+    radius_m = geo.clamp_radius_m(radius_m)
+
+    from placeroot import pmtiles
+
+    pm_feats = pmtiles.query(THEME, ["water"], lat, lon, radius_m, type_=TYPE_)
+    if pm_feats is not None:
+        containing_candidates = []
+        dist_candidates = []
+        sub_needle = subtype.lower() if subtype else None
+        cls_needle = water_class.lower() if water_class else None
+        ocean_only = _ocean_only_filter(subtype, water_class)
+        for _layer, _lat, _lon, dist_m, area_m2, props in pm_feats:
+            row_sub = props.get("subtype")
+            row_cls = props.get("class")
+            row_name = pmtiles.primary_name(props)
+            generalized = (row_sub in _OCEAN_SUBTYPES) or (
+                row_cls in _OCEAN_CLASSES and area_m2 >= 1_000_000.0
+            )
+            if dist_m == 0.0 and area_m2 > 0.0:
+                containing_candidates.append((area_m2, row_name, row_cls, row_sub, generalized))
+                continue
+            if ocean_only or generalized:
+                continue
+            if sub_needle and (not row_sub or sub_needle not in row_sub.lower()):
+                continue
+            if cls_needle and (not row_cls or cls_needle not in row_cls.lower()):
+                continue
+            dist_candidates.append((dist_m, row_name, row_sub, row_cls, props))
+        containing = None
+        if containing_candidates:
+            containing_candidates.sort(key=lambda x: x[0])
+            _area, cname, ccls, csub, cgen = containing_candidates[0]
+            containing = {"water_body": cname or ccls or csub, "generalized": bool(cgen)}
+        if ocean_only:
+            return [], radius_m, 0, containing
+        dist_candidates.sort(key=lambda x: x[0])
+        in_range_count = len(dist_candidates)
+        results = []
+        for dist_m, name, row_sub, row_cls, props in dist_candidates[:limit]:
+            row = {"subtype": row_sub, "class": row_cls, "distance_m": round(dist_m, 1)}
+            if name:
+                row = {"name": name, **row}
+            if props.get("is_salt"):
+                row["is_salt"] = True
+            if props.get("is_intermittent"):
+                row["is_intermittent"] = True
+            results.append(row)
+        return results, radius_m, in_range_count, containing
+
+    _ensure_spatial()
     upstream = _upstream_glob()
     missing = set(_check_schema(upstream))
     geom_expr = _geom_expr(upstream)
 
-    radius_m = geo.clamp_radius_m(radius_m)
     bbox = geo.bbox_around(lat, lon, radius_m * _BBOX_PREFILTER_PAD)
     xmin, ymin, xmax, ymax = bbox
     bbox_filter, params = geo.bbox_filter_sql(xmin, ymin, xmax, ymax)

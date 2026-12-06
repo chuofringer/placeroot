@@ -360,6 +360,62 @@ def land_use_at(lat: float, lon: float) -> dict:
     a dataset come back as None in their field rather than failing — see
     degraded_fields().
     """
+    from placeroot import pmtiles
+
+    # PMTiles fast path: single Z13 base tile answers both land_use and
+    # land_cover point-in-polygon in ~250 ms cold without LOAD spatial.
+    if not overture.dataset_is_pinned(THEME, TYPE_LAND_USE) and not overture.dataset_is_pinned(
+        THEME, TYPE_LAND_COVER
+    ):
+        pm_feats = pmtiles.query(
+            THEME,
+            ["land_use", "land_cover"],
+            lat,
+            lon,
+            0.0,
+            point_in_poly_only=True,
+            type_=TYPE_LAND_USE,
+        )
+        if pm_feats is not None:
+            lu_rows = sorted(
+                [f for f in pm_feats if f[0] == "land_use"],
+                key=lambda f: f[4],
+            )
+            lc_rows = sorted(
+                [f for f in pm_feats if f[0] == "land_cover"],
+                key=lambda f: f[4],
+            )
+            land_use = None
+            if lu_rows:
+                props = lu_rows[0][5]
+                land_use = {
+                    "subtype": props.get("subtype"),
+                    "class": props.get("class"),
+                    "name": pmtiles.primary_name(props),
+                }
+            land_cover = None
+            if lc_rows:
+                props = lc_rows[0][5]
+                land_cover = {
+                    "subtype": props.get("subtype"),
+                    "class": props.get("class"),
+                }
+            result = {"lat": lat, "lon": lon, "land_use": land_use, "land_cover": land_cover}
+            notes = []
+            if len(lu_rows) > 1:
+                notes.append(
+                    "multiple overlapping land_use polygons contain this point; "
+                    "returning the smallest/most specific"
+                )
+            if len(lc_rows) > 1:
+                notes.append(
+                    "multiple overlapping land_cover polygons contain this point; "
+                    "returning the smallest/most specific"
+                )
+            if notes:
+                result["note"] = " ".join(notes)
+            return result
+
     _ensure_spatial()
     # The two types are different datasets; run them concurrently on
     # cursors of the shared instance so a cold call costs the slower of
