@@ -720,7 +720,7 @@ def test_a_multi_tile_address_query_does_not_evict_its_own_tiles(address_cache, 
     assert len(tiles) >= 3
 
     paths = cache.local_paths_for_query(
-        con, _RELEASE, addresses.THEME, bbox, str(ADDRESSES_FIXTURE_PATH), lambda: con
+        con, _RELEASE, addresses.THEME, bbox, str(ADDRESSES_FIXTURE_PATH), con.cursor
     )
     assert paths is not None
     assert len(paths) == len(tiles)
