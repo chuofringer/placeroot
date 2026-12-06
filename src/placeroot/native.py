@@ -162,8 +162,10 @@ def pmtiles_route(
     dijkstra_speed: float,
     cache_dir: str,
     max_tiles: int = 400,
-) -> tuple[float, float] | None:
-    """Compute shortest-path (duration_s, distance_m) in Rust over transportation.pmtiles."""
+    want_path: bool = False,
+    want_shapes: bool = False,
+) -> tuple[float, float, list[tuple[float, float, float]]] | None:
+    """Compute shortest-path (duration_s, distance_m, path) in Rust over transportation.pmtiles."""
     if _impl is None or not hasattr(_impl, "pmtiles_route"):
         return None
     return _impl.pmtiles_route(
@@ -179,6 +181,8 @@ def pmtiles_route(
         respects_oneway,
         bake_time,
         dijkstra_speed,
+        want_path,
+        want_shapes,
         cache_dir,
         max_tiles,
     )

@@ -846,9 +846,11 @@ fn pmtiles_route(
     respects_oneway: bool,
     bake_time: bool,
     dijkstra_speed: f64,
+    want_path: bool,
+    want_shapes: bool,
     cache_dir: String,
     max_tiles: usize,
-) -> PyResult<Option<(f64, f64)>> {
+) -> PyResult<Option<(f64, f64, Vec<(f64, f64, f64)>)>> {
     py.detach(|| {
         pmtiles::route_pmtiles(
             url,
@@ -863,6 +865,8 @@ fn pmtiles_route(
             respects_oneway,
             bake_time,
             dijkstra_speed,
+            want_path,
+            want_shapes,
             cache_dir,
             max_tiles,
         )

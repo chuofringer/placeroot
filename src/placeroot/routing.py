@@ -3737,7 +3737,7 @@ def route(
             f"got mode={mode!r}"
         )
     avoid_classes = normalize_avoid(avoid)
-    if not include_path and not include_elevation and prefer is None:
+    if not include_elevation and prefer is None:
         if mode not in MODE_CONFIG:
             raise UnsupportedMode(mode)
         for value in (from_lat, from_lon, to_lat, to_lon):
@@ -3771,9 +3771,11 @@ def route(
             bake_time,
             dijkstra_speed,
             max_tiles=400,
+            want_path=include_path,
+            want_shapes=include_path,
         )
         if pm_res is not None:
-            duration_s, distance_m = pm_res
+            duration_s, distance_m, pm_pts = pm_res
             if duration_s < 0.0:
                 return _no_route_result(
                     from_lat, from_lon, to_lat, to_lon, mode, avoid=avoid_classes
@@ -3792,6 +3794,43 @@ def route(
                         f"mode {mode!r} already excludes {list(avoid_classes)}; "
                         "the route is unchanged by avoid"
                     )
+            if include_path:
+                max_tokens = budget.token_budget()
+                base_tokens = budget.estimate_tokens(result)
+                path_tokens = max_tokens - base_tokens - PATH_ENVELOPE_TOKENS
+                line = None
+                if path_tokens >= PATH_MIN_TOKENS and pm_pts:
+                    coords: list[list[float]] = []
+                    for pt_lat, pt_lon, _along in pm_pts:
+                        p = [
+                            round(pt_lon, PATH_COORD_PRECISION),
+                            round(pt_lat, PATH_COORD_PRECISION),
+                        ]
+                        if not coords or coords[-1] != p:
+                            coords.append(p)
+                    if len(coords) == 1:
+                        coords.append(list(coords[0]))
+                    if coords:
+                        simplified = simplify.simplify_geometry(
+                            {"type": "LineString", "coordinates": coords},
+                            max_tokens=path_tokens,
+                        )
+                        geometry = simplified["geometry"]
+                        g_coords = geometry["coordinates"]
+                        g_coords[0], g_coords[-1] = coords[0], coords[-1]
+                        if budget.estimate_tokens({"path": geometry}) <= path_tokens:
+                            line = (geometry, simplified["max_deviation_m"])
+                if line is None:
+                    explained = {**result, "path_omitted": True, "path_note": PATH_OMITTED_NOTE}
+                    flagged = {**result, "path_omitted": True}
+                    if budget.estimate_tokens(explained) <= max_tokens:
+                        result = explained
+                    elif budget.estimate_tokens(flagged) <= max_tokens:
+                        result = flagged
+                else:
+                    geometry, deviation_m = line
+                    result["path"] = geometry
+                    result["path_max_deviation_m"] = round(deviation_m, 2)
             return result
 
     graph, found, meta = _shortest_path(
@@ -4243,20 +4282,49 @@ def _corridor_candidates(
     two boxes); `capped` is True if any chunk filled its own limit, meaning
     that stretch of the corridor held more candidates than were measured.
     """
+    from placeroot import pmtiles as _pmtiles
+
+    if _pmtiles.enabled() and not overture.dataset_is_pinned("places", "place") and path_points:
+        all_coords = [(lat, lon) for lat, lon, _along in path_points]
+        whole_bbox = _corridor_bbox(all_coords, max_detour_m)
+        if -180.0 <= whole_bbox[0] <= whole_bbox[2] <= 180.0:
+            mid_lat = (whole_bbox[1] + whole_bbox[3]) * 0.5
+            mid_lon = (whole_bbox[0] + whole_bbox[2]) * 0.5
+            half_diag = _haversine_m(mid_lat, mid_lon, whole_bbox[3], whole_bbox[2]) + 50.0
+            if half_diag <= 5000.0:
+                return overture.find_places_in_bbox(
+                    whole_bbox,
+                    category,
+                    name,
+                    limit=overture.BBOX_MAX_CANDIDATES,
+                    near=(mid_lat, mid_lon),
+                )
+
     chunks = _path_chunks(path_points, CORRIDOR_BBOX_CHUNKS)
     per_chunk_limit = max(1, overture.BBOX_MAX_CANDIDATES // len(chunks))
-    by_key: dict = {}
-    capped = False
-    for chunk in chunks:
+
+    def _query_chunk(chunk: list[tuple[float, float, float]]) -> tuple[list[dict], bool]:
         coords = [(lat, lon) for lat, lon, _along in chunk]
         bbox = _corridor_bbox(coords, max_detour_m)
         # Proximity ranking compares raw longitudes, so it is only
         # meaningful for a box that hasn't been unwrapped past the seam.
         mid_lat, mid_lon = coords[len(coords) // 2]
         near = (mid_lat, mid_lon) if -180.0 <= bbox[0] and bbox[2] <= 180.0 else None
-        rows, chunk_capped = overture.find_places_in_bbox(
+        return overture.find_places_in_bbox(
             bbox, category, name, limit=per_chunk_limit, near=near
         )
+
+    if len(chunks) > 1 and _pmtiles.enabled():
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=min(4, len(chunks))) as pool:
+            chunk_results = list(pool.map(_query_chunk, chunks))
+    else:
+        chunk_results = [_query_chunk(c) for c in chunks]
+
+    by_key: dict = {}
+    capped = False
+    for rows, chunk_capped in chunk_results:
         capped = capped or chunk_capped
         for row in rows:
             key = row["id"] or ("", row["name"], row["lat"], row["lon"])
@@ -4323,13 +4391,61 @@ def places_along_route(
         )
     limit = max(0, min(int(limit), overture.MAX_ROWS))
 
-    graph, found, _meta = _shortest_path(from_lat, from_lon, to_lat, to_lon, mode)
-    if found is None:
-        return _no_route_result(from_lat, from_lon, to_lat, to_lon, mode)
-    duration_s, distance_m, path = found
+    if mode not in MODE_CONFIG:
+        raise UnsupportedMode(mode)
+    for value in (from_lat, from_lon, to_lat, to_lon):
+        if not _is_finite_number(value):
+            raise ValueError("from_lat/from_lon/to_lat/to_lon must be finite numbers")
 
-    sampled = _subsample_path(path, CORRIDOR_MAX_PATH_NODES)
-    path_points = [(*graph.coords[node_id], along_m) for node_id, along_m in sampled]
+    config = MODE_CONFIG[mode]
+    cap_m = ROUTE_MAX_STRAIGHT_LINE_M[mode]
+    straight_line_m = _haversine_m(from_lat, from_lon, to_lat, to_lon)
+    if straight_line_m > cap_m:
+        raise RouteTooLong(straight_line_m, cap_m)
+    base_radius_m = max(
+        straight_line_m / 2.0 * RADIUS_BUFFER + SNAP_RADIUS_M, ROUTE_MIN_RADIUS_M
+    )
+    if base_radius_m > config["max_radius_m"]:
+        raise RouteTooLong(straight_line_m, cap_m)
+
+    from placeroot import pmtiles as _pmtiles
+
+    bake_time = mode == "drive"
+    const_speed = config["default_speed_m_s"]
+    dijkstra_speed = 1.0 if bake_time else const_speed
+    pm_res = _pmtiles.route(
+        from_lat,
+        from_lon,
+        to_lat,
+        to_lon,
+        base_radius_m,
+        sorted(_excluded_classes_for(mode, ())),
+        mode,
+        config["respects_oneway"],
+        bake_time,
+        dijkstra_speed,
+        max_tiles=400,
+        want_path=True,
+        want_shapes=False,
+    )
+    graph_truncated = False
+    if pm_res is not None:
+        duration_s, distance_m, pm_pts = pm_res
+        if duration_s < 0.0:
+            return _no_route_result(from_lat, from_lon, to_lat, to_lon, mode)
+        if len(pm_pts) > CORRIDOR_MAX_PATH_NODES:
+            step = (len(pm_pts) - 1) / (CORRIDOR_MAX_PATH_NODES - 1)
+            path_points = [pm_pts[round(i * step)] for i in range(CORRIDOR_MAX_PATH_NODES)]
+        else:
+            path_points = pm_pts
+    else:
+        graph, found, _meta = _shortest_path(from_lat, from_lon, to_lat, to_lon, mode)
+        if found is None:
+            return _no_route_result(from_lat, from_lon, to_lat, to_lon, mode)
+        duration_s, distance_m, path = found
+        graph_truncated = graph.truncated
+        sampled = _subsample_path(path, CORRIDOR_MAX_PATH_NODES)
+        path_points = [(*graph.coords[node_id], along_m) for node_id, along_m in sampled]
 
     candidates, capped = _corridor_candidates(path_points, max_detour_m, category, name)
 
@@ -4355,7 +4471,7 @@ def places_along_route(
         },
     }
     notes = []
-    if graph.truncated:
+    if graph_truncated:
         notes.append(
             "the street graph hit its size cap; this route may be suboptimal or incomplete"
         )

@@ -1954,6 +1954,8 @@ struct CachedTransportTile {
     seg_cids: Vec<u64>,
     segments: Vec<FastSeg>,
     has_highway: bool,
+    raw_mvt: Vec<u8>,
+    tile_comp: u8,
 }
 
 static TRANSPORT_TILE_CACHE: OnceLock<Mutex<HashMap<(String, u8, u64, u64), Arc<CachedTransportTile>>>> =
@@ -2251,6 +2253,8 @@ fn decode_transport_tile_fast(
         seg_cids,
         segments,
         has_highway,
+        raw_mvt: Vec::new(),
+        tile_comp: 0,
     }
 }
 
@@ -2305,19 +2309,19 @@ async fn fetch_cached_transport_tiles_async(
         } else {
             raw
         };
-        Ok((
-            (z, tx, ty),
-            Arc::new(decode_transport_tile_fast(
-                mvt,
-                z,
-                tx,
-                ty,
-                excluded,
-                mode,
-                respects_oneway,
-                bake_time,
-            )),
-        ))
+        let mut tile = decode_transport_tile_fast(
+            mvt,
+            z,
+            tx,
+            ty,
+            excluded,
+            mode,
+            respects_oneway,
+            bake_time,
+        );
+        tile.raw_mvt = raw.to_vec();
+        tile.tile_comp = tile_comp;
+        Ok(((z, tx, ty), Arc::new(tile)))
     };
 
     let decoded: Vec<((u8, u64, u64), Arc<CachedTransportTile>)> = if fetched.len() >= 6 {
@@ -2916,6 +2920,217 @@ pub fn isochrone_pmtiles(
     ))
 }
 
+/// Extract curved LineString geometries ONLY for the winning `seg_key`s on a
+/// shortest path from the ~5-15 already-loaded tiles touching the route (~2-3ms).
+fn extract_winning_seg_shapes(
+    tiles_by_xy: &HashMap<(u64, u64), Arc<CachedTransportTile>>,
+    path_tiles: &HashSet<(u64, u64)>,
+    z: u8,
+    wanted_keys: &FastU64Set,
+) -> FastU64Map<Vec<(f64, f64)>> {
+    let mut shapes: FastU64Map<Vec<(f64, f64)>> =
+        HashMap::with_capacity_and_hasher(wanted_keys.len(), FastU64BuildHasher::default());
+    for &(tx, ty) in path_tiles {
+        let Some(td) = tiles_by_xy.get(&(tx, ty)) else {
+            continue;
+        };
+        if td.raw_mvt.is_empty() {
+            continue;
+        }
+        let mvt_owned;
+        let mvt: &[u8] = if td.tile_comp == 2 {
+            let Ok(dec) = gunzip(&td.raw_mvt) else {
+                continue;
+            };
+            mvt_owned = dec;
+            &mvt_owned
+        } else {
+            &td.raw_mvt
+        };
+        let mut pos = 0;
+        while pos < mvt.len() {
+            let Some(tag) = read_varint(mvt, &mut pos) else {
+                break;
+            };
+            let field = tag >> 3;
+            let wt = tag & 7;
+            if field == 3 && wt == 2 {
+                let Some(len) = read_varint(mvt, &mut pos) else {
+                    break;
+                };
+                let end = (pos + len as usize).min(mvt.len());
+                let layer_bytes = &mvt[pos..end];
+                pos = end;
+
+                let mut lp = 0;
+                let mut layer_name: &str = "";
+                let mut extent: f64 = 4096.0;
+                let mut keys: Vec<&str> = Vec::new();
+                let mut vals: Vec<Option<&str>> = Vec::new();
+                let mut raw_features: Vec<&[u8]> = Vec::new();
+
+                while lp < layer_bytes.len() {
+                    let Some(lt) = read_varint(layer_bytes, &mut lp) else {
+                        break;
+                    };
+                    match (lt >> 3, lt & 7) {
+                        (1, 2) => {
+                            let Some(n) = read_varint(layer_bytes, &mut lp) else {
+                                break;
+                            };
+                            let e = (lp + n as usize).min(layer_bytes.len());
+                            layer_name = std::str::from_utf8(&layer_bytes[lp..e]).unwrap_or("");
+                            lp = e;
+                        }
+                        (2, 2) => {
+                            let Some(n) = read_varint(layer_bytes, &mut lp) else {
+                                break;
+                            };
+                            let e = (lp + n as usize).min(layer_bytes.len());
+                            raw_features.push(&layer_bytes[lp..e]);
+                            lp = e;
+                        }
+                        (3, 2) => {
+                            let Some(n) = read_varint(layer_bytes, &mut lp) else {
+                                break;
+                            };
+                            let e = (lp + n as usize).min(layer_bytes.len());
+                            keys.push(std::str::from_utf8(&layer_bytes[lp..e]).unwrap_or(""));
+                            lp = e;
+                        }
+                        (4, 2) => {
+                            let Some(n) = read_varint(layer_bytes, &mut lp) else {
+                                break;
+                            };
+                            let e = (lp + n as usize).min(layer_bytes.len());
+                            let vb = &layer_bytes[lp..e];
+                            let mut vp = 0;
+                            let mut sval: Option<&str> = None;
+                            while vp < vb.len() {
+                                let Some(vt) = read_varint(vb, &mut vp) else {
+                                    break;
+                                };
+                                if (vt >> 3) == 1 && (vt & 7) == 2 {
+                                    if let Some(sn) = read_varint(vb, &mut vp) {
+                                        let se = (vp + sn as usize).min(vb.len());
+                                        sval = std::str::from_utf8(&vb[vp..se]).ok();
+                                        break;
+                                    }
+                                } else if skip_pb_field(vb, &mut vp, vt & 7).is_none() {
+                                    break;
+                                }
+                            }
+                            vals.push(sval);
+                            lp = e;
+                        }
+                        (5, 0) => {
+                            if let Some(v) = read_varint(layer_bytes, &mut lp) {
+                                extent = v as f64;
+                            }
+                        }
+                        _ => {
+                            if skip_pb_field(layer_bytes, &mut lp, lt & 7).is_none() {
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if layer_name != "segment" {
+                    continue;
+                }
+                let Some(k_id) = keys.iter().position(|&k| k == "id") else {
+                    continue;
+                };
+                let mut tags: Vec<usize> = Vec::with_capacity(24);
+                let mut geom_cmds: Vec<u32> = Vec::with_capacity(32);
+
+                for feat in raw_features {
+                    tags.clear();
+                    geom_cmds.clear();
+                    let mut fp = 0;
+                    while fp < feat.len() {
+                        let Some(ft) = read_varint(feat, &mut fp) else {
+                            break;
+                        };
+                        match (ft >> 3, ft & 7) {
+                            (2, 2) => {
+                                let Some(n) = read_varint(feat, &mut fp) else {
+                                    break;
+                                };
+                                let e = (fp + n as usize).min(feat.len());
+                                let mut tp = fp;
+                                while tp < e {
+                                    if let Some(v) = read_varint(feat, &mut tp) {
+                                        tags.push(v as usize);
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                fp = e;
+                            }
+                            (4, 2) => {
+                                let Some(n) = read_varint(feat, &mut fp) else {
+                                    break;
+                                };
+                                let e = (fp + n as usize).min(feat.len());
+                                let mut gp = fp;
+                                while gp < e {
+                                    if let Some(v) = read_varint(feat, &mut gp) {
+                                        geom_cmds.push(v as u32);
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                fp = e;
+                            }
+                            _ => {
+                                if skip_pb_field(feat, &mut fp, ft & 7).is_none() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let mut matched_key: Option<u64> = None;
+                    for pair in tags.chunks_exact(2) {
+                        if pair[0] == k_id {
+                            if let Some(Some(sid)) = vals.get(pair[1]) {
+                                let sk = fnv1a_u64(sid);
+                                if wanted_keys.contains(&sk) {
+                                    matched_key = Some(sk);
+                                }
+                            }
+                            break;
+                        }
+                    }
+                    let Some(sk) = matched_key else { continue };
+                    let paths = decode_mvt_geom(&geom_cmds);
+                    if let Some(line) = paths.iter().max_by_key(|p| p.len()) {
+                        if line.len() > 2 {
+                            let pts: Vec<(f64, f64)> = line
+                                .iter()
+                                .map(|&(px, py)| {
+                                    let (lo, la) = tile_pixel_to_lonlat(z, tx, ty, px, py, extent);
+                                    (la, lo)
+                                })
+                                .collect();
+                            let keep = shapes
+                                .get(&sk)
+                                .map_or(true, |prev| pts.len() > prev.len());
+                            if keep {
+                                shapes.insert(sk, pts);
+                            }
+                        }
+                    }
+                }
+            } else if skip_pb_field(mvt, &mut pos, wt).is_none() {
+                break;
+            }
+        }
+    }
+    shapes
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn route_pmtiles_async(
     url: String,
@@ -2930,9 +3145,11 @@ async fn route_pmtiles_async(
     respects_oneway: bool,
     bake_time: bool,
     dijkstra_speed: f64,
+    want_path: bool,
+    want_shapes: bool,
     cache_dir: PathBuf,
     max_tiles: usize,
-) -> Result<Option<(f64, f64)>, String> {
+) -> Result<Option<(f64, f64, Vec<(f64, f64, f64)>)>, String> {
     if root_bytes.len() < 127 || &root_bytes[..7] != b"PMTiles" {
         return Err("invalid pmroot bytes".to_string());
     }
@@ -3039,17 +3256,18 @@ async fn route_pmtiles_async(
         HashMap::with_capacity_and_hasher(65_536, FastU64BuildHasher::default());
     let mut seen_segs: FastU64Set =
         HashSet::with_capacity_and_hasher(65_536, FastU64BuildHasher::default());
-    let mut pending_pairs: Vec<(u64, u64, f64, bool, bool)> = Vec::new();
+    let mut pending_pairs: Vec<(u64, u64, f64, bool, bool, u64)> = Vec::new();
     let mut node_index: FastU64Map<usize> =
         HashMap::with_capacity_and_hasher(65_536, FastU64BuildHasher::default());
     let mut lats: Vec<f64> = Vec::with_capacity(65_536);
     let mut lons: Vec<f64> = Vec::with_capacity(65_536);
-    let mut adj: Vec<Vec<(u32, f64, f64)>> = Vec::with_capacity(65_536);
+    let mut adj: Vec<Vec<(u32, f64, f64, u64)>> = Vec::with_capacity(65_536);
     let mut undir: Vec<Vec<u32>> = Vec::with_capacity(65_536);
 
     let max_heur_speed = if bake_time { 40.0 } else { dijkstra_speed };
     let max_tile_idx = (1u64 << max_z) - 1;
     let mut loaded_tiles: HashSet<(u64, u64)> = HashSet::new();
+    let mut tiles_by_xy: HashMap<(u64, u64), Arc<CachedTransportTile>> = HashMap::new();
 
     // Wave 0 = elliptical corridor (~60% fewer tiles than full circle);
     // Wave 1 (only if needed) = remaining circle tiles for large detours.
@@ -3085,7 +3303,10 @@ async fn route_pmtiles_async(
         )
         .await?;
 
-        for (_, td) in &tiles_data {
+        for ((tx, ty), td) in &tiles_data {
+            if want_shapes {
+                tiles_by_xy.insert((*tx, *ty), td.clone());
+            }
             for &(cid, la, lo) in &td.connectors {
                 connectors.entry(cid).or_insert((la, lo));
             }
@@ -3097,7 +3318,7 @@ async fn route_pmtiles_async(
                           node_index: &mut FastU64Map<usize>,
                           lats: &mut Vec<f64>,
                           lons: &mut Vec<f64>,
-                          adj: &mut Vec<Vec<(u32, f64, f64)>>,
+                          adj: &mut Vec<Vec<(u32, f64, f64, u64)>>,
                           undir: &mut Vec<Vec<u32>>|
          -> usize {
             if let Some(&idx) = node_index.get(&cid) {
@@ -3117,11 +3338,12 @@ async fn route_pmtiles_async(
                         spd: f64,
                         fwd: bool,
                         bwd: bool,
+                        sk: u64,
                         connectors: &FastU64Map<(f64, f64)>,
                         node_index: &mut FastU64Map<usize>,
                         lats: &mut Vec<f64>,
                         lons: &mut Vec<f64>,
-                        adj: &mut Vec<Vec<(u32, f64, f64)>>,
+                        adj: &mut Vec<Vec<(u32, f64, f64, u64)>>,
                         undir: &mut Vec<Vec<u32>>|
          -> bool {
             let (Some(&(la_a, lo_a)), Some(&(la_b, lo_b))) = (connectors.get(&ca), connectors.get(&cb))
@@ -3138,23 +3360,24 @@ async fn route_pmtiles_async(
             undir[na].push(nb as u32);
             undir[nb].push(na as u32);
             if fwd {
-                adj[na].push((nb as u32, w_s, len_m));
+                adj[na].push((nb as u32, w_s, len_m, sk));
             }
             if bwd {
-                adj[nb].push((na as u32, w_s, len_m));
+                adj[nb].push((na as u32, w_s, len_m, sk));
             }
             true
         };
 
         if !pending_pairs.is_empty() {
             let mut still_pending = Vec::new();
-            for (ca, cb, spd, fwd, bwd) in pending_pairs.drain(..) {
+            for (ca, cb, spd, fwd, bwd, sk) in pending_pairs.drain(..) {
                 if !add_pair(
                     ca,
                     cb,
                     spd,
                     fwd,
                     bwd,
+                    sk,
                     &connectors,
                     &mut node_index,
                     &mut lats,
@@ -3162,7 +3385,7 @@ async fn route_pmtiles_async(
                     &mut adj,
                     &mut undir,
                 ) {
-                    still_pending.push((ca, cb, spd, fwd, bwd));
+                    still_pending.push((ca, cb, spd, fwd, bwd, sk));
                 }
             }
             pending_pairs = still_pending;
@@ -3182,6 +3405,7 @@ async fn route_pmtiles_async(
                         seg.speed_m_s,
                         seg.fwd,
                         seg.bwd,
+                        seg.seg_key,
                         &connectors,
                         &mut node_index,
                         &mut lats,
@@ -3189,7 +3413,7 @@ async fn route_pmtiles_async(
                         &mut adj,
                         &mut undir,
                     ) {
-                        pending_pairs.push((w[0], w[1], seg.speed_m_s, seg.fwd, seg.bwd));
+                        pending_pairs.push((w[0], w[1], seg.speed_m_s, seg.fwd, seg.bwd, seg.seg_key));
                     }
                 }
             }
@@ -3245,18 +3469,26 @@ async fn route_pmtiles_async(
             continue;
         };
         if src == dst {
-            return Ok(Some((0.0, 0.0)));
+            let pts = if want_path {
+                vec![(lats[src], lons[src], 0.0)]
+            } else {
+                Vec::new()
+            };
+            return Ok(Some((0.0, 0.0, pts)));
         }
         if adj[src].is_empty() {
-            // Origin snapped to a directed sink (0 outgoing edges) strictly inside
-            // loaded tiles: no larger extraction radius can connect src -> dst.
-            return Ok(Some((-1.0, -1.0)));
+            return Ok(Some((-1.0, -1.0, Vec::new())));
         }
 
         let dst_lat = lats[dst];
         let dst_lon = lons[dst];
         let mut g_cost = vec![f64::INFINITY; n];
         let mut dist_m = vec![0.0f64; n];
+        let mut parent: Vec<(usize, u64)> = if want_path {
+            vec![(usize::MAX, 0); n]
+        } else {
+            Vec::new()
+        };
         let mut heap: BinaryHeap<AStarState> = BinaryHeap::new();
         g_cost[src] = 0.0;
         let h0 = haversine_m(lats[src], lons[src], dst_lat, dst_lon) / max_heur_speed;
@@ -3268,17 +3500,101 @@ async fn route_pmtiles_async(
 
         while let Some(AStarState { g_cost: gu, node: u, .. }) = heap.pop() {
             if u == dst {
-                return Ok(Some((gu, dist_m[dst])));
+                if !want_path {
+                    return Ok(Some((gu, dist_m[dst], Vec::new())));
+                }
+                // Reconstruct winning node chain src -> ... -> dst
+                let mut chain: Vec<(usize, u64)> = Vec::new();
+                let mut cur = dst;
+                while cur != src {
+                    let (prev, sk) = parent[cur];
+                    chain.push((cur, sk));
+                    if prev == usize::MAX {
+                        break;
+                    }
+                    cur = prev;
+                }
+                chain.push((src, 0));
+                chain.reverse();
+
+                if !want_shapes {
+                    let pts: Vec<(f64, f64, f64)> = chain
+                        .iter()
+                        .map(|&(idx, _)| (lats[idx], lons[idx], dist_m[idx]))
+                        .collect();
+                    return Ok(Some((gu, dist_m[dst], pts)));
+                }
+
+                // Extract exact curved road geometries ONLY for winning segments on path
+                let mut wanted_keys: FastU64Set =
+                    HashSet::with_capacity_and_hasher(chain.len(), FastU64BuildHasher::default());
+                let mut path_tiles: HashSet<(u64, u64)> = HashSet::new();
+                for &(idx, sk) in &chain {
+                    if sk != 0 {
+                        wanted_keys.insert(sk);
+                    }
+                    let (xf, yf) = lonlat_to_tile_f(lons[idx], lats[idx], max_z);
+                    path_tiles.insert((xf.floor() as u64, yf.floor() as u64));
+                }
+                let seg_shapes =
+                    extract_winning_seg_shapes(&tiles_by_xy, &path_tiles, max_z, &wanted_keys);
+
+                let mut pts: Vec<(f64, f64, f64)> = Vec::with_capacity(chain.len() * 3);
+                pts.push((lats[src], lons[src], 0.0));
+                for w in chain.windows(2) {
+                    let u_idx = w[0].0;
+                    let (v_idx, sk) = w[1];
+                    let (la_a, lo_a, da) = (lats[u_idx], lons[u_idx], dist_m[u_idx]);
+                    let (la_b, lo_b, db) = (lats[v_idx], lons[v_idx], dist_m[v_idx]);
+                    if let Some(poly) = seg_shapes.get(&sk) {
+                        let mut ia = 0usize;
+                        let mut best_a = f64::INFINITY;
+                        let mut ib = 0usize;
+                        let mut best_b = f64::INFINITY;
+                        for (pi, &(pla, plo)) in poly.iter().enumerate() {
+                            let d1 = haversine_m(la_a, lo_a, pla, plo);
+                            if d1 < best_a {
+                                best_a = d1;
+                                ia = pi;
+                            }
+                            let d2 = haversine_m(la_b, lo_b, pla, plo);
+                            if d2 < best_b {
+                                best_b = d2;
+                                ib = pi;
+                            }
+                        }
+                        if best_a <= 30.0 && best_b <= 30.0 && ia != ib {
+                            if ia < ib {
+                                let span = (ib - ia) as f64;
+                                for pi in (ia + 1)..ib {
+                                    let frac = (pi - ia) as f64 / span;
+                                    pts.push((poly[pi].0, poly[pi].1, da + frac * (db - da)));
+                                }
+                            } else {
+                                let span = (ia - ib) as f64;
+                                for pi in ((ib + 1)..ia).rev() {
+                                    let frac = (ia - pi) as f64 / span;
+                                    pts.push((poly[pi].0, poly[pi].1, da + frac * (db - da)));
+                                }
+                            }
+                        }
+                    }
+                    pts.push((la_b, lo_b, db));
+                }
+                return Ok(Some((gu, dist_m[dst], pts)));
             }
             if gu > g_cost[u] {
                 continue;
             }
-            for &(nxt, w_s, len_m) in &adj[u] {
+            for &(nxt, w_s, len_m, sk) in &adj[u] {
                 let ni = nxt as usize;
                 let ng = gu + w_s;
                 if ng < g_cost[ni] {
                     g_cost[ni] = ng;
                     dist_m[ni] = dist_m[u] + len_m;
+                    if want_path {
+                        parent[ni] = (u, sk);
+                    }
                     let h = haversine_m(lats[ni], lons[ni], dst_lat, dst_lon) / max_heur_speed;
                     heap.push(AStarState {
                         f_cost: ng + h,
@@ -3314,7 +3630,7 @@ async fn route_pmtiles_async(
             }
         }
         if !touched_boundary {
-            return Ok(Some((-1.0, -1.0)));
+            return Ok(Some((-1.0, -1.0, Vec::new())));
         }
     }
 
@@ -3335,9 +3651,11 @@ pub fn route_pmtiles(
     respects_oneway: bool,
     bake_time: bool,
     dijkstra_speed: f64,
+    want_path: bool,
+    want_shapes: bool,
     cache_dir: String,
     max_tiles: usize,
-) -> Result<Option<(f64, f64)>, String> {
+) -> Result<Option<(f64, f64, Vec<(f64, f64, f64)>)>, String> {
     runtime().block_on(route_pmtiles_async(
         url,
         root_bytes,
@@ -3351,6 +3669,8 @@ pub fn route_pmtiles(
         respects_oneway,
         bake_time,
         dijkstra_speed,
+        want_path,
+        want_shapes,
         PathBuf::from(cache_dir),
         max_tiles,
     ))

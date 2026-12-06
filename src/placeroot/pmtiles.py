@@ -177,25 +177,32 @@ def isochrone(
     if target is None:
         return None
     url, root_bytes = target
-    try:
-        return native.pmtiles_isochrone(
-            url,
-            root_bytes,
-            float(lat),
-            float(lon),
-            float(radius_m),
-            list(excluded_classes),
-            mode,
-            bool(respects_oneway),
-            bool(bake_time),
-            float(max_seconds),
-            float(dijkstra_speed),
-            str(cache.cache_dir()),
-            int(max_tiles),
-        )
-    except Exception as e:  # noqa: BLE001 - strictly best-effort fast path
-        logger.debug("pmtiles isochrone fallback: %s", e)
-        return None
+    for attempt in range(2):
+        try:
+            return native.pmtiles_isochrone(
+                url,
+                root_bytes,
+                float(lat),
+                float(lon),
+                float(radius_m),
+                list(excluded_classes),
+                mode,
+                bool(respects_oneway),
+                bool(bake_time),
+                float(max_seconds),
+                float(dijkstra_speed),
+                str(cache.cache_dir()),
+                int(max_tiles),
+            )
+        except Exception as e:  # noqa: BLE001 - strictly best-effort fast path
+            if attempt == 0 and "http" in str(e).lower():
+                import time
+
+                time.sleep(0.15)
+                continue
+            logger.debug("pmtiles isochrone fallback: %s", e)
+            return None
+    return None
 
 
 def route(
@@ -210,29 +217,40 @@ def route(
     bake_time: bool,
     dijkstra_speed: float,
     max_tiles: int = 400,
-) -> tuple[float, float] | None:
-    """Compute shortest-path (duration_s, distance_m) in Rust from transportation.pmtiles."""
+    want_path: bool = False,
+    want_shapes: bool = False,
+) -> tuple[float, float, list[tuple[float, float, float]]] | None:
+    """Compute shortest-path (duration_s, distance_m, path) in Rust from transportation.pmtiles."""
     target = _can_use_public_pmtiles("transportation", type_="segment")
     if target is None:
         return None
     url, root_bytes = target
-    try:
-        return native.pmtiles_route(
-            url,
-            root_bytes,
-            float(from_lat),
-            float(from_lon),
-            float(to_lat),
-            float(to_lon),
-            float(radius_m),
-            list(excluded_classes),
-            mode,
-            bool(respects_oneway),
-            bool(bake_time),
-            float(dijkstra_speed),
-            str(cache.cache_dir()),
-            int(max_tiles),
-        )
-    except Exception as e:  # noqa: BLE001 - strictly best-effort fast path
-        logger.debug("pmtiles route fallback: %s", e)
-        return None
+    for attempt in range(2):
+        try:
+            return native.pmtiles_route(
+                url,
+                root_bytes,
+                float(from_lat),
+                float(from_lon),
+                float(to_lat),
+                float(to_lon),
+                float(radius_m),
+                list(excluded_classes),
+                mode,
+                bool(respects_oneway),
+                bool(bake_time),
+                float(dijkstra_speed),
+                str(cache.cache_dir()),
+                int(max_tiles),
+                want_path=bool(want_path),
+                want_shapes=bool(want_shapes),
+            )
+        except Exception as e:  # noqa: BLE001 - strictly best-effort fast path
+            if attempt == 0 and "http" in str(e).lower():
+                import time
+
+                time.sleep(0.15)
+                continue
+            logger.debug("pmtiles route fallback: %s", e)
+            return None
+    return None

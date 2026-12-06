@@ -1881,11 +1881,55 @@ def find_places_in_bbox(
     UpstreamUnavailable if the remote scan fails after retries.
     """
     limit = max(0, int(limit))
+    xmin, ymin, xmax, ymax = bbox
+    rec_types = recreation.matching_types(category=category)
+    if limit > 0 and -180.0 <= xmin <= xmax <= 180.0:
+        mid_lat = (ymin + ymax) * 0.5
+        mid_lon = (xmin + xmax) * 0.5
+        half_diag = geo.haversine_m(mid_lat, mid_lon, ymax, xmax) + 50.0
+        if half_diag <= 6000.0:
+            pm_rows = _pmtiles_find_places(
+                mid_lat,
+                mid_lon,
+                half_diag,
+                category=category,
+                categories=None,
+                name=name,
+                min_confidence=None,
+                operating_status=None,
+                brand=None,
+                has_website=None,
+                has_phone=None,
+                limit=max(limit * 4, 2000),
+                offset=0,
+                allow_name_fallback=False,
+                rec_types=rec_types,
+            )
+            if pm_rows is not None:
+                in_box: list[dict] = []
+                for r in pm_rows:
+                    if xmin <= r["lon"] <= xmax and ymin <= r["lat"] <= ymax:
+                        row = dict(r)
+                        row.pop("distance_m", None)
+                        in_box.append(row)
+                if near is not None:
+                    nlat, nlon = near
+                    coslat = max(math.cos(math.radians(nlat)), 1e-6)
+                    in_box.sort(
+                        key=lambda r: (
+                            (r["lat"] - nlat) ** 2 + ((r["lon"] - nlon) * coslat) ** 2,
+                            r["name"] or "",
+                            r["id"] or "",
+                        )
+                    )
+                else:
+                    in_box.sort(key=lambda r: (r["name"] or "", r["id"] or ""))
+                capped = len(in_box) >= limit
+                return in_box[:limit], capped
+
     upstream = _upstream_glob()
     missing = set(_check_schema(upstream))
-    xmin, ymin, xmax, ymax = bbox
     bbox_filter, params = _bbox_filter_sql(xmin, ymin, xmax, ymax)
-    rec_types = recreation.matching_types(category=category)
     from_source, has_recreation = _places_source(bbox, recreation_types=rec_types)
     filters = [bbox_filter]
     filters.extend(_name_filter(missing, has_recreation))
