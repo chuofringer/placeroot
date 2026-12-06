@@ -242,7 +242,12 @@ env vars; see below.) The ones an operator is most likely to reach for:
 | `PLACEROOT_HTTP_TIMEOUT_S` | `30` | DuckDB's HTTP timeout, in seconds, for remote parquet reads (#507) |
 | `PLACEROOT_INLINE_TILE_COPY` | off | `1` restores the old inline first-touch tile COPY under `conn_lock` for heavy themes instead of the background bbox-pushdown scan (#510) |
 | `PLACEROOT_CACHE_DIVISIONS_MAX_MB` | `100` | Eviction cap, in MB, for persisted division polygons |
-| `PLACEROOT_NATIVE` | on | `0` disables the optional `placeroot_native` Rust accelerator for routing even when it is installed (#515) |
+| `PLACEROOT_NATIVE` | on | `0` disables the optional `placeroot_native` Rust accelerator even when it is installed, including the PMTiles and slicer fast paths below (#515) |
+| `PLACEROOT_PMTILES` | on | With `placeroot_native` installed: `0` disables the PMTiles fast path (places, buildings, divisions, routing and isochrones from Overture's tile archives) and falls back to DuckDB (#553) |
+| `PLACEROOT_FAST_S3` | on | With `placeroot_native` installed: `0` disables the Parquet row-group slicer that copies the row groups a bbox needs into compact local files (#553) |
+| `PLACEROOT_FAST_S3_MAX_MB` | `24` | The slicer falls back to DuckDB's own scan when a query's row groups exceed this many MB (#553) |
+| `PLACEROOT_FAST_S3_ALL` | off | `1` lets the slicer handle every theme, not only places, buildings, addresses and base land/land-use/water (#553) |
+| `PLACEROOT_HTTP_CACHE` | off | `1` loads DuckDB's `cache_httpfs` community extension, if installed, as a persistent on-disk HTTP range cache. It never downloads the extension (#553) |
 | `PLACEROOT_WARM_REGION` | unset | `lat,lon,radius_m` to pre-warm at startup, on top of the automatic metadata pre-warm |
 | `PLACEROOT_HOME` | unset | A free-text city/area (`"Seattle, WA"`) resolved once, lazily, and used as a *bias* — never a filter — toward that region in `geocode`/`resolve_place`/`find_near`/`from_to` ranking (#406), plus a background tile pre-warm for it at startup. Only breaks same-tier ties (the "which Springfield" case); a genuinely better-ranked distant match still wins, and out-of-region results are never dropped. `geocode`'s answer carries a one-line disclosure note only when the bias actually changed the top result. An unresolvable value logs once and disables the bias — never an error. |
 | `PLACEROOT_DATA_PATH` / `PLACEROOT_DATA_PATH_<THEME>` | unset | Pin a theme to a local dataset instead of live S3 |
@@ -284,6 +289,13 @@ wins.
 `placeroot_native` is an optional compiled extension (source in `native/`)
 for the two routing hot spots: the street-graph build from the segment rows,
 and the target Dijkstra behind `route`, `map_match` and `places_along_route`.
+Since 0.13.0 it also provides the cold-query fast paths (#553): PMTiles v3
+reads over Overture's tile archives for places, buildings, divisions, routes
+and isochrones, and a Parquet row-group slicer. Each falls back to DuckDB on
+any error, and `PLACEROOT_PMTILES=0` / `PLACEROOT_FAST_S3=0` turn them off.
+The routing answers below are identical with or without the extension. The
+PMTiles route and isochrone answers are checked against the DuckDB path in
+`tests/test_native_pmtiles_and_slicer.py`, within 0.5%.
 It is not installed by default, and nothing requires it: `uvx placeroot`
 stays pure Python. Answers are identical with or without it, including the
 tie-breaking order; `tests/test_native_routing.py` checks this on the routing

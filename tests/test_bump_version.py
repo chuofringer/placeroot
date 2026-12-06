@@ -165,3 +165,28 @@ def test_current_tool_surface_is_read_by_real_introspection():
     tools = bump_version.tools_registered_now()
     assert "find_places" in tools
     assert len(tools) > 10
+
+
+def test_registered_at_rev_sees_tools_with_stacked_decorators():
+    # A tool with a second decorator under @_tool used to be missed at the old
+    # tag, so every release chip announced it as new.
+    source = (
+        '@_tool("Find places")\n'
+        "@_upstream_errors\n"
+        "def find_places(lat, lon):\n"
+        "    pass\n\n"
+        "@_tool()\n"
+        "def route(a, b):\n"
+        "    pass\n\n"
+        "@mcp.tool()\n"
+        "def geocode(q):\n"
+        "    pass\n\n"
+        "@_upstream_errors\n"
+        "def not_a_tool(x):\n"
+        "    pass\n"
+    )
+    assert set(bump_version._REGISTERED_AT_REV_RE.findall(source)) == {
+        "find_places",
+        "route",
+        "geocode",
+    }
