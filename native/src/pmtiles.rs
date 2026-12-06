@@ -1166,7 +1166,7 @@ fn decode_transport_tile(
                             }
                             fp = e;
                         }
-                        (4, 2) if is_conn => {
+                        (4, 2) if is_conn || z < 14 => {
                             let Some(n) = read_varint(feat, &mut fp) else {
                                 break;
                             };
@@ -1248,19 +1248,79 @@ fn decode_transport_tile(
                     }
                     let Some(cj) = conns_json else { continue };
                     let mut cids: Vec<String> = Vec::new();
+                    let mut ats: Vec<f64> = Vec::new();
                     let needle = "\"connector_id\":\"";
                     let mut rest = cj;
                     while let Some(idx) = rest.find(needle) {
                         let after = &rest[idx + needle.len()..];
                         if let Some(end_q) = after.find('"') {
                             cids.push(after[..end_q].to_string());
-                            rest = &after[end_q + 1..];
+                            let tail = &after[end_q + 1..];
+                            let at_val = if z < 14 {
+                                tail.find("\"at\":").and_then(|ai| {
+                                    let s = &tail[ai + 5..];
+                                    let end_num = s
+                                        .find(|c: char| !matches!(c, '0'..='9' | '.' | '-' | 'e' | 'E' | '+'))
+                                        .unwrap_or(s.len());
+                                    s[..end_num].parse::<f64>().ok()
+                                }).unwrap_or(0.0)
+                            } else {
+                                0.0
+                            };
+                            ats.push(at_val.clamp(0.0, 1.0));
+                            rest = tail;
                         } else {
                             break;
                         }
                     }
                     if cids.len() < 2 {
                         continue;
+                    }
+                    // At z < 14, Overture omits the `connector` point layer; recover exact
+                    // connector coordinates by interpolating `at` along the segment LineString.
+                    if z < 14 && !geom_cmds.is_empty() {
+                        let paths = decode_mvt_geom(&geom_cmds);
+                        if let Some(line) = paths.first() {
+                            if line.len() >= 2 {
+                                let mut pts: Vec<(f64, f64)> = Vec::with_capacity(line.len());
+                                for &(px, py) in line {
+                                    let (lo, la) = tile_pixel_to_lonlat(z, tx, ty, px, py, extent);
+                                    pts.push((la, lo));
+                                }
+                                let mut cum: Vec<f64> = Vec::with_capacity(pts.len());
+                                cum.push(0.0);
+                                for w in pts.windows(2) {
+                                    let d = haversine_m(w[0].0, w[0].1, w[1].0, w[1].1);
+                                    cum.push(cum.last().copied().unwrap_or(0.0) + d);
+                                }
+                                let total = *cum.last().unwrap_or(&0.0);
+                                for (cid, &at) in cids.iter().zip(ats.iter()) {
+                                    if connectors.contains_key(cid) {
+                                        continue;
+                                    }
+                                    let target = at * total;
+                                    let mut pos_pt = pts[0];
+                                    if at >= 1.0 || total <= 0.0 {
+                                        pos_pt = *pts.last().unwrap();
+                                    } else if at > 0.0 {
+                                        let mut idx = 1usize;
+                                        while idx + 1 < cum.len() && cum[idx] < target {
+                                            idx += 1;
+                                        }
+                                        let seg_len = cum[idx] - cum[idx - 1];
+                                        let frac = if seg_len > 0.0 {
+                                            ((target - cum[idx - 1]) / seg_len).clamp(0.0, 1.0)
+                                        } else {
+                                            0.0
+                                        };
+                                        let (la0, lo0) = pts[idx - 1];
+                                        let (la1, lo1) = pts[idx];
+                                        pos_pt = (la0 + frac * (la1 - la0), lo0 + frac * (lo1 - lo0));
+                                    }
+                                    connectors.insert(cid.clone(), pos_pt);
+                                }
+                            }
+                        }
                     }
                     segments.push((
                         cids,
@@ -1302,26 +1362,27 @@ async fn build_graph_pmtiles_async(
     let internal_comp = root_bytes[97];
     let tile_comp = root_bytes[98];
     let max_z = root_bytes[101];
+    let use_z = max_z;
 
     let dlat = radius_m / 111_320.0;
     let dlon = radius_m / (111_320.0 * lat.to_radians().cos().abs().max(1e-6));
     if lon - dlon < -180.0 || lon + dlon > 180.0 {
         return Ok(None);
     }
-    let (x0f, y1f) = lonlat_to_tile_f(lon - dlon, lat - dlat, max_z);
-    let (x1f, y0f) = lonlat_to_tile_f(lon + dlon, lat + dlat, max_z);
+    let (x0f, y1f) = lonlat_to_tile_f(lon - dlon, lat - dlat, use_z);
+    let (x1f, y0f) = lonlat_to_tile_f(lon + dlon, lat + dlat, use_z);
     let (x0, x1) = (x0f.floor() as u64, x1f.floor() as u64);
     let (y0, y1) = (y0f.floor() as u64, y1f.floor() as u64);
     let mut tiles = Vec::new();
     for x in x0..=x1 {
         for y in y0..=y1 {
             // Exact tile lon/lat bounds; skip corner tiles outside the query circle.
-            let (lon_w, lat_n) = tile_pixel_to_lonlat(max_z, x, y, 0.0, 0.0, 1.0);
-            let (lon_e, lat_s) = tile_pixel_to_lonlat(max_z, x, y, 1.0, 1.0, 1.0);
+            let (lon_w, lat_n) = tile_pixel_to_lonlat(use_z, x, y, 0.0, 0.0, 1.0);
+            let (lon_e, lat_s) = tile_pixel_to_lonlat(use_z, x, y, 1.0, 1.0, 1.0);
             let clat = lat.clamp(lat_s, lat_n);
             let clon = lon.clamp(lon_w, lon_e);
             if haversine_m(lat, lon, clat, clon) <= radius_m {
-                tiles.push((max_z, x, y));
+                tiles.push((use_z, x, y));
             }
         }
     }

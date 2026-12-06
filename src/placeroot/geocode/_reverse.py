@@ -19,6 +19,31 @@ def _nearest_address(lat: float, lon: float) -> dict | None:
     addresses-side failure, and "the cache could not reach upstream to
     materialize a tile" is one of those.
     """
+    from placeroot import pmtiles as _pmtiles
+
+    if _pmtiles.enabled():
+        pm_used = False
+        for radius_m in (200.0, 1000.0):
+            feats = _pmtiles.query("addresses", ["address"], lat, lon, radius_m, type_="address")
+            if feats is None:
+                break
+            pm_used = True
+            if feats:
+                feats.sort(key=lambda f: f[3])
+                _layer, flat, flon, dist_m, _area, props = feats[0]
+                return {
+                    "street": props.get("street"),
+                    "number": props.get("number"),
+                    "postcode": props.get("postcode"),
+                    "lat": round(flat, 6),
+                    "lon": round(flon, 6),
+                    "distance_m": round(dist_m, 1),
+                }
+        if pm_used:
+            # No address within 1 km in PMTiles (sparse/unmapped area like Greece) —
+            # degrade cleanly instead of running a slow 5 km S3 Parquet scan.
+            return None
+
     glob = _pkg.addresses._upstream_glob()
     cols = _pkg.overture.probe_schema(glob)
     if cols is not None and "street" not in cols:
@@ -66,6 +91,36 @@ def _nearest_division(lat: float, lon: float, country: str | None = None) -> dic
     reverse_geocode can surface them without a second query (#446) — the
     same columns this query already reads for the `country` filter above.
     """
+    from placeroot import pmtiles as _pmtiles
+
+    if _pmtiles.enabled():
+        for radius_m in (2000.0, 20000.0):
+            feats = _pmtiles.query("divisions", ["division"], lat, lon, radius_m, type_="division")
+            if feats is None:
+                break
+            candidates = []
+            for _layer, _flat, _flon, dist_m, _area, props in feats:
+                sub = props.get("subtype")
+                if sub not in ("locality", "localadmin", "neighborhood"):
+                    continue
+                if country and props.get("country") != country:
+                    continue
+                pname = _pmtiles.primary_name(props)
+                if not pname:
+                    continue
+                candidates.append((dist_m, pname, sub, props))
+            if candidates:
+                candidates.sort(key=lambda x: x[0])
+                _d, pname, sub, props = candidates[0]
+                hier = _pmtiles.parse_json_prop(props.get("hierarchies"))
+                chain = _pkg._admin_context(hier, self_name=pname)
+                result = {"name": pname, "subtype": sub, "admin_context": [*chain, pname]}
+                if props.get("country") is not None:
+                    result["country"] = props["country"]
+                if props.get("region") is not None:
+                    result["region"] = props["region"]
+                return result
+
     glob = _pkg.overture.upstream_glob(theme="divisions", type_="division")
     cols = _pkg.overture.probe_schema(glob)
     if cols is not None and "names" not in cols:
@@ -124,8 +179,13 @@ def reverse_geocode(lat: float, lon: float) -> dict:
     from, when the active dataset has those columns — omitted, not
     null-filled, otherwise (#446).
     """
-    address = _nearest_address(lat, lon)
-    division = _pkg._nearest_division(lat, lon)
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_addr = pool.submit(_nearest_address, lat, lon)
+        f_div = pool.submit(_pkg._nearest_division, lat, lon)
+        address = f_addr.result()
+        division = f_div.result()
     admin_context = division["admin_context"] if division else []
 
     if address is not None:

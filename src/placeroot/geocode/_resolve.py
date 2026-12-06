@@ -490,40 +490,48 @@ def _resolve_place_impl(
         # Fast path 2: when PMTiles is enabled and we have a phrase + reference
         # (no alias_pin, no guessed split anchor), probe within 2 km first
         # (~0.5s via PMTiles). Most city-center landmarks sit inside 2 km of
-        # the city centroid; if that yields a confident match, skip the 20 km
-        # DuckDB scan.
+        # the city centroid; if geocode_hits already found an exact local place
+        # or the 2 km probe yields an exact/prefix/contains match, skip the
+        # 20 km DuckDB scan.
         pm_confident_hit = False
         if (
             not alias_pin_matched
             and alias_pin is None
             and split_cover_tokens is None
-            and phrase is not None
             and type_token is None
         ):
             from placeroot import pmtiles as _pmtiles
 
             if _pmtiles.enabled():
-                pm_rows = _pkg.overture.find_places(
-                    ref_lat,
-                    ref_lon,
-                    radius_m=2000,
-                    name=phrase,
-                    limit=_pkg._RESOLVE_OVERFETCH,
-                    allow_name_fallback=False,
-                )
                 if any(
-                    r.get("name")
-                    and _pkg._best_place_label(
-                        r["name"], query, query_alternates, context_words
-                    )
-                    == _pkg._CONFIDENT_PLACE_LABEL
-                    for r in pm_rows
+                    r["type"] == "place"
+                    and geocode_place_labels.get(r["id"]) == _pkg._CONFIDENT_PLACE_LABEL
+                    and geo.haversine_m(ref_lat, ref_lon, r["lat"], r["lon"]) <= 2500.0
+                    for r in geocode_hits
                 ):
-                    for row in pm_rows:
-                        if row["id"] and row["id"] not in seen_place_ids:
-                            seen_place_ids.add(row["id"])
-                            place_rows.append(row)
                     pm_confident_hit = True
+                elif phrase is not None:
+                    pm_rows = _pkg.overture.find_places(
+                        ref_lat,
+                        ref_lon,
+                        radius_m=2000,
+                        name=phrase,
+                        limit=_pkg._RESOLVE_OVERFETCH,
+                        allow_name_fallback=False,
+                    )
+                    if any(
+                        r.get("name")
+                        and _pkg._best_place_label(
+                            r["name"], query, query_alternates, context_words
+                        )
+                        in ("exact", "prefix", "contains")
+                        for r in pm_rows
+                    ):
+                        for row in pm_rows:
+                            if row["id"] and row["id"] not in seen_place_ids:
+                                seen_place_ids.add(row["id"])
+                                place_rows.append(row)
+                        pm_confident_hit = True
 
         if not alias_pin_matched and not pm_confident_hit:
             def _name_scan(token: str, fuzzy: bool) -> Callable[[], list[dict]]:
