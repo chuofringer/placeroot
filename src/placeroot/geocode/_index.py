@@ -55,6 +55,52 @@ def _copy_and_publish(con: duckdb.DuckDBPyConnection, sql: str, tmp_path: Path, 
         raise
 
 
+_mem_tables_lock = threading.Lock()
+_mem_tables: dict[str, tuple[int, str, int, int]] = {}
+
+
+def _mem_table_sql(parquet_path: str, kind: str) -> str:
+    """Return an in-memory DuckDB table name backing `parquet_path`, or read_parquet().
+
+    Loading the bundled/materialized 21 MB divisions tables into DuckDB RAM once
+    per process cuts warm geocode() latency from ~317 ms (per-query Parquet
+    decompression) to ~40 ms. Keyed on (shared_instance id, path, mtime_ns, size)
+    so a table rebuild or test DB reset reloads cleanly. Falls back to
+    read_parquet() on any error or when PLACEROOT_GEOCODE_MEM_CACHE=0.
+    """
+    fallback = f"read_parquet('{parquet_path}')"
+    if os.environ.get("PLACEROOT_GEOCODE_MEM_CACHE", "1").strip().lower() in ("0", "false", "off"):
+        return fallback
+    try:
+        st = os.stat(parquet_path)
+    except OSError:
+        return fallback
+    from placeroot import db
+
+    # Inside isolated_reads(), never run DDL on the shared instance: use the
+    # in-memory table if already populated, otherwise fall back to read_parquet.
+    in_isolated = getattr(db._isolation, "conn", None) is not None
+    shared = db._instance
+    if shared is None:
+        return fallback
+    table_name = f"main._placeroot_geocode_{kind}"
+    sig = (id(shared), parquet_path, st.st_mtime_ns, st.st_size)
+    with _mem_tables_lock:
+        if _mem_tables.get(kind) == sig:
+            return table_name
+        if in_isolated:
+            return fallback
+        try:
+            with db.conn_lock._global:
+                shared.execute(
+                    f"CREATE OR REPLACE TABLE {table_name} AS SELECT * FROM {fallback}"
+                )
+            _mem_tables[kind] = sig
+            return table_name
+        except duckdb.Error:
+            return fallback
+
+
 def _clear_table_derived_caches() -> None:
     """Drop every in-process memo derived from a local table's contents:
     called when a table is (re)published and from clear_resolve_session."""
@@ -62,6 +108,8 @@ def _clear_table_derived_caches() -> None:
     _pkg._division_named_exactly_cached.cache_clear()
     with _pkg._anchor_memo_lock:
         _pkg._anchor_memo.clear()
+    with _mem_tables_lock:
+        _mem_tables.clear()
 
 
 def _publish_copied_parquet(con: duckdb.DuckDBPyConnection, tmp_path: Path, path: Path) -> None:

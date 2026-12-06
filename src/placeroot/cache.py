@@ -1229,6 +1229,16 @@ def source_sql(
             return f"read_parquet([{joined}])"
     if not upstream_fallback:
         return None
+    # Native Rust HTTP/2 coalesced row-group slicer (fast_s3.py): when the
+    # optional placeroot_native extension is installed and caching is enabled,
+    # pull only the intersecting row groups over HTTP/2 into local sparse
+    # Parquet files so DuckDB reads locally instead of paying S3 RTTs.
+    if enabled():
+        from placeroot import fast_s3
+
+        sliced = fast_s3.sparse_source_sql(theme, upstream_glob, bbox, str(cache_dir()))
+        if sliced is not None:
+            return sliced
     # Bundled release manifest (manifest.py): a bbox-bounded direct scan can
     # read just the files whose extent intersects the box, skipping the
     # per-file footer pass over the whole theme. None -> plain glob.

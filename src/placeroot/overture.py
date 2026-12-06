@@ -381,6 +381,7 @@ def _with_recreation(
     bbox: tuple[float, float, float, float] | None,
     theme: str = THEME,
     schedule_missing: bool = True,
+    recreation_types: tuple[str, ...] | list[str] | None = None,
 ) -> tuple[str, bool]:
     """`source`, unioned with the recreation layer unless it is switched off.
 
@@ -420,7 +421,9 @@ def _with_recreation(
     """
     if theme != THEME:
         return source, False
-    branches = recreation.union_branches(bbox, schedule_missing=schedule_missing)
+    branches = recreation.union_branches(
+        bbox, schedule_missing=schedule_missing, types=recreation_types
+    )
     if not branches:
         return source, False
     # FALSE, not NULL, on the Overture side: the marker is read as a plain
@@ -431,7 +434,9 @@ def _with_recreation(
 
 
 def _places_source(
-    bbox: tuple[float, float, float, float] | None, theme: str = THEME
+    bbox: tuple[float, float, float, float] | None,
+    theme: str = THEME,
+    recreation_types: tuple[str, ...] | list[str] | None = None,
 ) -> tuple[str, bool]:
     """SQL FROM-clause source for a places query, and whether the recreation
     layer is part of it: local cache tiles, or upstream.
@@ -448,7 +453,7 @@ def _places_source(
         source = cache.source_sql(theme, upstream, bbox)
     except duckdb.Error as e:
         raise UpstreamUnavailable(str(e)) from e
-    return _with_recreation(source, bbox, theme)
+    return _with_recreation(source, bbox, theme, recreation_types=recreation_types)
 
 
 def _name_filter(missing: set[str], has_recreation: bool) -> list[str]:
@@ -1243,7 +1248,16 @@ def find_places(
         bbox_filter, distance_filter = geo_filters
     else:
         bbox_filter, distance_filter, params, bbox, _radius_m = area_geometry(lat, lon, radius_m)
-    from_source, has_recreation = _places_source(bbox)
+    rec_types = recreation.matching_types(
+        category=category,
+        categories=categories,
+        min_confidence=min_confidence,
+        operating_status=operating_status,
+        brand=brand,
+        has_website=has_website,
+        has_phone=has_phone,
+    )
+    from_source, has_recreation = _places_source(bbox, recreation_types=rec_types)
     base_filters = [bbox_filter, distance_filter]
     base_filters.extend(_name_filter(missing, has_recreation))
     if categories:
@@ -1355,7 +1369,8 @@ def find_places_for_categories(
     upstream = _upstream_glob()
     missing = set(_check_schema(upstream))
     bbox_filter, distance_filter, params, bbox, _radius_m = area_geometry(lat, lon, radius_m)
-    from_source, has_recreation = _places_source(bbox)
+    rec_types = recreation.matching_types(categories=slugs)
+    from_source, has_recreation = _places_source(bbox, recreation_types=rec_types)
     filters = [bbox_filter, distance_filter]
     filters.extend(_name_filter(missing, has_recreation))
     filters.extend(_place_categories_or_filter(missing, slugs, params))
@@ -1467,7 +1482,8 @@ def find_places_in_bbox(
     missing = set(_check_schema(upstream))
     xmin, ymin, xmax, ymax = bbox
     bbox_filter, params = _bbox_filter_sql(xmin, ymin, xmax, ymax)
-    from_source, has_recreation = _places_source(bbox)
+    rec_types = recreation.matching_types(category=category)
+    from_source, has_recreation = _places_source(bbox, recreation_types=rec_types)
     filters = [bbox_filter]
     filters.extend(_name_filter(missing, has_recreation))
     filters.extend(_place_category_name_filters(missing, category, name, params))
@@ -1841,7 +1857,16 @@ def find_places_in_division(
         "geom_wkb": geom_wkb,
     }
     bbox = (div_xmin, div_ymin, div_xmax, div_ymax)
-    from_source, has_recreation = _places_source(bbox)
+    rec_types = recreation.matching_types(
+        category=category,
+        categories=categories,
+        min_confidence=min_confidence,
+        operating_status=operating_status,
+        brand=brand,
+        has_website=has_website,
+        has_phone=has_phone,
+    )
+    from_source, has_recreation = _places_source(bbox, recreation_types=rec_types)
     filters = [bbox_filter, contains_filter]
     if within_polygon is not None:
         filters.extend(_within_polygon_filters(within_polygon, params)[0])
@@ -1954,7 +1979,15 @@ def find_places_grouped_by_category(
         bbox_filter, distance_filter = geo_filters
     else:
         bbox_filter, distance_filter, params, bbox, _radius_m = area_geometry(lat, lon, radius_m)
-    from_source, has_recreation = _places_source(bbox)
+    rec_types = recreation.matching_types(
+        categories=categories,
+        min_confidence=min_confidence,
+        operating_status=operating_status,
+        brand=brand,
+        has_website=has_website,
+        has_phone=has_phone,
+    )
+    from_source, has_recreation = _places_source(bbox, recreation_types=rec_types)
     filters = [bbox_filter, distance_filter]
     filters.extend(_name_filter(missing, has_recreation))
     filters.extend(_place_categories_multi_filter(missing, categories, params))
@@ -2597,7 +2630,8 @@ def _count_places_by_category(
     bbox_filter, distance_filter, params, bbox, _effective_radius_m = area_geometry(
         lat, lon, radius_m
     )
-    from_source, has_recreation = _places_source(bbox)
+    rec_types = recreation.matching_types(categories=categories)
+    from_source, has_recreation = _places_source(bbox, recreation_types=rec_types)
     filters = [bbox_filter, distance_filter]
     predicates = []
     for j, category in enumerate(categories):

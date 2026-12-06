@@ -17,9 +17,11 @@
 //! The Python side (src/placeroot/native.py) is the only importer. Nothing
 //! here reads the environment or touches global state.
 
-use pyo3::exceptions::PyValueError;
+mod s3_fast;
+
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyAnyMethods;
+use pyo3::types::{PyAnyMethods, PyBytes, PyBytesMethods};
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap};
 
@@ -104,6 +106,67 @@ fn parse_linestring(wkt: &str) -> Option<Vec<(f64, f64)>> {
         let lon: f64 = a.parse().ok()?;
         let lat: f64 = b.parse().ok()?;
         pts.push((lon, lat));
+    }
+    Some(pts)
+}
+
+/// Parse an ISO WKB / EWKB LineString directly into (lon, lat) pairs.
+fn parse_linestring_wkb(raw: &[u8]) -> Option<Vec<(f64, f64)>> {
+    if raw.len() < 9 {
+        return None;
+    }
+    let le = match raw[0] {
+        1 => true,
+        0 => false,
+        _ => return None,
+    };
+    let read_u32 = |off: usize| -> u32 {
+        let b: [u8; 4] = raw[off..off + 4].try_into().unwrap();
+        if le { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) }
+    };
+    let read_f64 = |off: usize| -> f64 {
+        let b: [u8; 8] = raw[off..off + 8].try_into().unwrap();
+        if le { f64::from_le_bytes(b) } else { f64::from_be_bytes(b) }
+    };
+    let gtype = read_u32(1);
+    let mut off = 5usize;
+    let has_srid = (gtype & 0x2000_0000) != 0;
+    let mut has_z = (gtype & 0x8000_0000) != 0;
+    let mut has_m = (gtype & 0x4000_0000) != 0;
+    let mut base = gtype & 0x1FFF_FFFF;
+    if base >= 3000 {
+        has_z = true;
+        has_m = true;
+        base -= 3000;
+    } else if base >= 2000 {
+        has_m = true;
+        base -= 2000;
+    } else if base >= 1000 {
+        has_z = true;
+        base -= 1000;
+    }
+    if base != 2 {
+        return None;
+    }
+    if has_srid {
+        off += 4;
+    }
+    if raw.len() < off + 4 {
+        return None;
+    }
+    let npts = read_u32(off) as usize;
+    off += 4;
+    let stride = 2 + usize::from(has_z) + usize::from(has_m);
+    let needed = off.checked_add(npts.checked_mul(stride)?.checked_mul(8)?)?;
+    if raw.len() < needed {
+        return None;
+    }
+    let mut pts = Vec::with_capacity(npts);
+    for _ in 0..npts {
+        let lon = read_f64(off);
+        let lat = read_f64(off + 8);
+        pts.push((lon, lat));
+        off += stride * 8;
     }
     Some(pts)
 }
@@ -229,25 +292,38 @@ fn read_connector(conn: &Bound<'_, PyAny>) -> PyResult<(f64, String)> {
     Ok((at, id))
 }
 
-/// One segment as Python prepared it: geometry, connectors, the one-way
-/// decision for the mode, and the drive speed (1.0 when the graph is untimed).
+/// One segment as Python prepared it: geometry (WKB bytes or WKT str),
+/// connectors, the one-way decision for the mode, and the drive speed.
 struct Segment<'py> {
-    wkt: String,
+    geom: Bound<'py, PyAny>,
     connectors: Bound<'py, PyAny>,
     forward_allowed: bool,
     backward_allowed: bool,
     speed_m_s: f64,
 }
 
+fn parse_geom(geom: &Bound<'_, PyAny>) -> Option<Vec<(f64, f64)>> {
+    if let Ok(b) = geom.cast::<PyBytes>() {
+        return parse_linestring_wkb(b.as_bytes());
+    }
+    if let Ok(s) = geom.extract::<String>() {
+        return parse_linestring(&s);
+    }
+    if let Ok(v) = geom.extract::<Vec<u8>>() {
+        return parse_linestring_wkb(&v);
+    }
+    None
+}
+
 /// Replays build_graph's segment loop for one prepared row. `row` is the
 /// index into the Python-side list, reported back so Python can attach the
-/// primary name. Rows that Python would `continue` past (bad WKT, fewer than
-/// two points) emit nothing, exactly as the Python loop does.
+/// primary name. Rows that Python would `continue` past (bad WKT/WKB, fewer
+/// than two points) emit nothing, exactly as the Python loop does.
 fn add_segment(out: &mut GraphOut, radius_m: f64, row: i64, seg: &Segment<'_>) -> PyResult<()> {
     let connectors = &seg.connectors;
     let (forward_allowed, backward_allowed) = (seg.forward_allowed, seg.backward_allowed);
     let speed_m_s = seg.speed_m_s;
-    let pts = match parse_linestring(&seg.wkt) {
+    let pts = match parse_geom(&seg.geom) {
         Some(p) if p.len() >= 2 => p,
         _ => return Ok(()),
     };
@@ -367,15 +443,15 @@ fn build_graph_arrays(rows: &Bound<'_, PyAny>, earth_radius_m: f64) -> PyResult<
     let mut out = GraphOut::default();
     for (i, item) in rows.try_iter()?.enumerate() {
         let item = item?;
-        let (wkt, connectors, forward_allowed, backward_allowed, speed_m_s): (
-            String,
+        let (geom, connectors, forward_allowed, backward_allowed, speed_m_s): (
+            Bound<'_, PyAny>,
             Bound<'_, PyAny>,
             bool,
             bool,
             f64,
         ) = item.extract()?;
         let seg = Segment {
-            wkt,
+            geom,
             connectors,
             forward_allowed,
             backward_allowed,
@@ -596,10 +672,32 @@ fn dijkstra(
     Ok(csr.search(source_idx, target_idx, speed_m_s, max_cost))
 }
 
+/// Fetch only the intersecting Parquet row groups over HTTP/2 with hedged
+/// retries into local sparse Parquet files (0 metadata RTTs once footers are
+/// cached). Releases the GIL during network and disk I/O.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn fetch_sparse_parquet_slices(
+    py: Python<'_>,
+    urls: Vec<String>,
+    xmin: f64,
+    ymin: f64,
+    xmax: f64,
+    ymax: f64,
+    cache_dir: String,
+    max_rg_bytes: u64,
+) -> PyResult<Option<Vec<String>>> {
+    py.detach(move || {
+        s3_fast::fetch_sparse_parquet_slices(urls, xmin, ymin, xmax, ymax, cache_dir, max_rg_bytes)
+    })
+    .map_err(PyRuntimeError::new_err)
+}
+
 #[pymodule]
 fn placeroot_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(build_graph_arrays, m)?)?;
     m.add_function(wrap_pyfunction!(dijkstra, m)?)?;
+    m.add_function(wrap_pyfunction!(fetch_sparse_parquet_slices, m)?)?;
     m.add_class::<Csr>()?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())

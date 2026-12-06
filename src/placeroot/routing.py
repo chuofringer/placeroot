@@ -113,6 +113,7 @@ import math
 import os
 import pickle
 import stat
+import struct
 import threading
 from collections import OrderedDict
 from collections.abc import Iterable
@@ -753,8 +754,59 @@ def _edge_shape(
     return [line[i] for i in kept if 0 < i < len(line) - 1], dropped_m
 
 
-def _parse_linestring_wkt(wkt: str) -> list[tuple[float, float]]:
-    """ "LINESTRING (lon1 lat1, lon2 lat2, ...)" -> [(lon, lat), ...]."""
+_ORIG_GEOM_EXPR = geo.geom_expr
+
+
+def _parse_linestring_wkb(raw: bytes | bytearray | memoryview) -> list[tuple[float, float]]:
+    """Parse an ISO WKB / EWKB LineString into [(lon, lat), ...] without LOAD spatial."""
+    buf = memoryview(raw)
+    if len(buf) < 9:
+        raise ValueError("truncated WKB linestring")
+    byte_order = buf[0]
+    if byte_order == 1:
+        endian = "<"
+    elif byte_order == 0:
+        endian = ">"
+    else:
+        raise ValueError(f"invalid WKB byte order: {byte_order}")
+    gtype = struct.unpack_from(endian + "I", buf, 1)[0]
+    offset = 5
+    # EWKB flags: SRID (0x20000000), Z (0x80000000), M (0x40000000)
+    has_srid = bool(gtype & 0x20000000)
+    has_z = bool(gtype & 0x80000000)
+    has_m = bool(gtype & 0x40000000)
+    base_type = gtype & 0x1FFFFFFF
+    if base_type >= 3000:
+        has_z = has_m = True
+        base_type -= 3000
+    elif base_type >= 2000:
+        has_m = True
+        base_type -= 2000
+    elif base_type >= 1000:
+        has_z = True
+        base_type -= 1000
+    if base_type != 2:
+        raise ValueError(f"expected WKB LineString (2), got {base_type}")
+    if has_srid:
+        offset += 4
+    if len(buf) < offset + 4:
+        raise ValueError("truncated WKB linestring count")
+    npts = struct.unpack_from(endian + "I", buf, offset)[0]
+    offset += 4
+    stride = 2 + int(has_z) + int(has_m)
+    needed = offset + npts * stride * 8
+    if len(buf) < needed:
+        raise ValueError("truncated WKB linestring coordinates")
+    coords = struct.unpack_from(f"{endian}{npts * stride}d", buf, offset)
+    if stride == 2:
+        return [(coords[i], coords[i + 1]) for i in range(0, len(coords), 2)]
+    return [(coords[i], coords[i + 1]) for i in range(0, len(coords), stride)]
+
+
+def _parse_linestring_wkt(wkt: str | bytes | bytearray | memoryview) -> list[tuple[float, float]]:
+    """ "LINESTRING (lon1 lat1, lon2 lat2, ...)" or raw WKB bytes -> [(lon, lat), ...]."""
+    if isinstance(wkt, (bytes, bytearray, memoryview)):
+        return _parse_linestring_wkb(wkt)
     inner = wkt.strip()
     inner = inner[inner.index("(") + 1 : inner.rindex(")")]
     points = []
@@ -1362,7 +1414,14 @@ def build_graph(
     # speed_limits/access_restrictions above rather than being ESSENTIAL_COLUMNS.
     names_missing = present is not None and "names" not in present
     names_expr = "NULL" if names_missing else "names"
-    wkt_expr = geo.geom_expr(upstream, as_wkt=True)
+    # DuckDB reads both Overture GeoParquet (GEOMETRY) and local WKB BLOB
+    # fixtures as raw WKB bytes without loading the spatial extension (~440 ms
+    # cold) or formatting WKT text; _parse_linestring_wkt and placeroot_native
+    # decode both WKB bytes and WKT strings directly. Honor monkeypatched
+    # geo.geom_expr (unit tests that inject a custom SQL expression).
+    wkt_expr = (
+        "geometry" if geo.geom_expr is _ORIG_GEOM_EXPR else geo.geom_expr(upstream, as_wkt=True)
+    )
     # Overture's transportation theme also carries rail (and other non-road)
     # segments under the same table; subtype isn't in our fixture (road-only
     # by construction) so this only filters when the column is actually
@@ -1425,14 +1484,10 @@ def build_graph(
         LIMIT {MAX_GRAPH_SEGMENTS + 1}
     """
     try:
-        # The WKT expression above may need ST_AsText/ST_GeomFromWKB —
-        # ensure the spatial extension is loaded on the shared connection
-        # before running it (issue #40: this module used to load spatial
-        # unconditionally at connection-creation time; now it's lazy, like
-        # divisions.py/buildings.py). Called outside conn_lock (it takes
-        # the lock itself) but still inside this try, so a load failure
-        # surfaces as UpstreamUnavailable exactly like a query failure did.
-        db.ensure_spatial()
+        # Only load the spatial extension when the geometry expression actually
+        # calls an ST_* function (e.g. a monkeypatched WKT expression in tests).
+        if "ST_" in wkt_expr:
+            db.ensure_spatial()
         with db.read_conn() as rc:
             rows = rc.execute(sql, params).fetchall()
     except duckdb.Error as e:

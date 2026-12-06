@@ -414,13 +414,78 @@ def _projection(
         WHERE class IN ({class_list}){prune}{dedupe}"""
 
 
+@functools.cache
+def _type_match_tokens(type_: str) -> frozenset[str]:
+    """Lowercased taxonomy.primary slugs and basic_category branches a base type emits.
+
+    Used by matching_types() to prune base-theme branches whose projected rows
+    can never satisfy a caller's category filter (find_places matches both
+    taxonomy.primary and basic_category via substring ILIKE).
+    """
+    from placeroot import categories
+
+    tokens: set[str] = set()
+    for slug in SOURCES.get(type_, {}).values():
+        tokens.add(slug.lower())
+        hierarchy = categories.hierarchy_for(slug)
+        if hierarchy:
+            tokens.add(hierarchy[0].lower())
+    return frozenset(tokens)
+
+
+def matching_types(
+    *,
+    category: str | None = None,
+    categories: list[str] | tuple[str, ...] | None = None,
+    min_confidence: float | None = None,
+    operating_status: str | None = None,
+    brand: str | None = None,
+    has_website: bool | None = None,
+    has_phone: bool | None = None,
+) -> tuple[str, ...]:
+    """Subset of SOURCES keys whose projected rows could satisfy these filters.
+
+    Base-theme recreation rows carry NULL for confidence, operating_status,
+    brand, websites, and phones, and emit only the small fixed set of slugs in
+    SOURCES. Skipping branches that cannot match avoids 1-2 extra S3 scans and
+    the self-anti-join dedup on every non-recreation places query.
+    """
+    if (
+        min_confidence is not None
+        or operating_status is not None
+        or brand is not None
+        or has_website is True
+        or has_phone is True
+    ):
+        return ()
+
+    wanted: list[str] = []
+    if categories:
+        wanted.extend(s.strip().lower() for s in categories if s and s.strip())
+    elif category and category.strip():
+        wanted.append(category.strip().lower())
+
+    if not wanted:
+        return tuple(SOURCES.keys())
+
+    matched: list[str] = []
+    for type_ in SOURCES:
+        tokens = _type_match_tokens(type_)
+        if any(w in tok for w in wanted for tok in tokens):
+            matched.append(type_)
+    return tuple(matched)
+
+
 def union_branches(
-    bbox: tuple[float, float, float, float] | None, schedule_missing: bool = True
+    bbox: tuple[float, float, float, float] | None,
+    schedule_missing: bool = True,
+    types: tuple[str, ...] | list[str] | None = None,
 ) -> list[str]:
     """Projected SELECTs to union onto a places query, one per base type.
 
     bbox bounds the tile-cache lookup; pass None for an unbounded id
-    lookup (see _from_source).
+    lookup (see _from_source). types, when provided, restricts the union to
+    the named SOURCES keys (an empty sequence skips all base-theme scans).
 
     Empty when the layer is off, or when a base-theme dataset is missing a
     column the projection cannot do without — a base theme whose schema
@@ -436,8 +501,12 @@ def union_branches(
     if not enabled():
         return []
 
+    selected = SOURCES.keys() if types is None else [t for t in types if t in SOURCES]
+    if not selected:
+        return []
+
     branches = []
-    for type_ in SOURCES:
+    for type_ in selected:
         if _reaches_past_a_pinned_deployment(type_):
             continue
         missing, upstream_readable = _branch_missing(type_)

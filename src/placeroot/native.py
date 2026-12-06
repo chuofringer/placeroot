@@ -32,3 +32,20 @@ def build_graph_arrays(rows: list, earth_radius_m: float) -> tuple:
 def csr(indptr: list, indices: list, weights: list, lengths: list):
     """A reusable CSR search object (placeroot_native.Csr)."""
     return _impl.Csr(indptr, indices, weights, lengths)
+
+
+def fetch_sparse_parquet_slices(
+    urls: list[str],
+    xmin: float,
+    ymin: float,
+    xmax: float,
+    ymax: float,
+    cache_dir: str,
+    max_rg_bytes: int,
+) -> list[str] | None:
+    """Fetch intersecting Parquet row groups via HTTP/2 into sparse local files."""
+    if _impl is None or not hasattr(_impl, "fetch_sparse_parquet_slices"):
+        return None
+    return _impl.fetch_sparse_parquet_slices(
+        urls, xmin, ymin, xmax, ymax, cache_dir, max_rg_bytes
+    )
