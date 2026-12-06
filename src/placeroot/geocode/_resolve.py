@@ -613,12 +613,15 @@ def _resolve_place_impl(
                             alias_pin_matched = True
 
         # Fast path 2: when PMTiles is enabled and we have a reference (no
-        # alias_pin), check if geocode_hits already returned a literal match
-        # within 6.5 km (covering split_cover_tokens when #464 applies), or
-        # probe 2 km -> 6 km via Rust-filtered PMTiles (~0.35-0.75s). Only fall
-        # through to the 20 km DuckDB + type-word scans when no literal match exists.
+        # alias_pin, no #469 type-word scan whose _support could outrank a
+        # plain name hit), check if geocode_hits or a 2 km -> 6 km Rust-filtered
+        # PMTiles probe already yields an "exact" match strictly inside the
+        # probe's km-rounding margin (probe_r - 500 m). Since "exact" is the top
+        # tier and _rank_candidate sorts by rounded near_km before prominence,
+        # no candidate outside probe_r can outrank such a hit — preserving top-1
+        # parity with the 20 km pure-Python scan while saving ~10-15s cold.
         pm_confident_hit = False
-        if not alias_pin_matched and alias_pin is None:
+        if not alias_pin_matched and alias_pin is None and type_token is None:
             from placeroot import pmtiles as _pmtiles
 
             if _pmtiles.enabled():
@@ -631,9 +634,9 @@ def _resolve_place_impl(
                 if any(
                     r["type"] == "place"
                     and r.get("name")
-                    and geocode_place_labels.get(r["id"]) in ("exact", "prefix")
+                    and geocode_place_labels.get(r["id"]) == "exact"
                     and _covers_split(r["name"])
-                    and geo.haversine_m(ref_lat, ref_lon, r["lat"], r["lon"]) <= 6500.0
+                    and geo.haversine_m(ref_lat, ref_lon, r["lat"], r["lon"]) <= 6000.0
                     for r in geocode_hits
                 ):
                     pm_confident_hit = True
@@ -656,13 +659,15 @@ def _resolve_place_impl(
                                     limit=_pkg._RESOLVE_OVERFETCH,
                                     allow_name_fallback=False,
                                 )
+                            safe_r = probe_r - 500.0
                             if any(
                                 r.get("name")
                                 and _covers_split(r["name"])
                                 and _pkg._best_place_label(
                                     r["name"], query, query_alternates, context_words
                                 )
-                                in ("exact", "prefix")
+                                == "exact"
+                                and geo.haversine_m(ref_lat, ref_lon, r["lat"], r["lon"]) <= safe_r
                                 for r in pm_rows
                             ):
                                 for row in pm_rows:

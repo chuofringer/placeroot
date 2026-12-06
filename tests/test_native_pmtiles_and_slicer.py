@@ -867,3 +867,374 @@ def test_compact_parquet_slicer_parity_and_non_sparse(tmp_path: Path):
     finally:
         srv.close()
         con.close()
+
+
+# ---------------------------------------------------------------------------
+# 4. Multi-tile boundary-crossing parity against a real DuckDB Parquet fixture
+# ---------------------------------------------------------------------------
+
+
+def _wkb_linestring(pts_latlon: list[tuple[float, float]]) -> bytes:
+    """Encode `(lat, lon)` sequence as little-endian WKB LineString (`lon, lat`)."""
+    header = struct.pack("<BII", 1, 2, len(pts_latlon))
+    body = b"".join(struct.pack("<dd", lon, lat) for lat, lon in pts_latlon)
+    return header + body
+
+
+def test_pmtiles_tile_boundary_crossing_parity_with_duckdb_parquet(monkeypatch, tmp_path: Path):
+    """Multi-tile road network where segments span 2-3 z=14 tile boundaries,
+    carry interior connectors in different tiles, repeat across adjacent MVT
+    tiles, and include partial-between speed/access rules — checked directly
+    against DuckDB reading the identical GeoParquet dataset."""
+    # Grid spanning 3 x 3 z=14 tiles near Munich (48.12..48.17, 11.55..11.65)
+    # z=14 tile span at 48.14N is ~0.022 deg lon x ~0.0146 deg lat.
+    nodes = {
+        # West-to-east highway spanning 4 tiles with interior connectors in distinct tiles
+        "hw_0": (48.1400, 11.5500),
+        "hw_1": (48.1400, 11.5750),
+        "hw_2": (48.1400, 11.6000),
+        "hw_3": (48.1400, 11.6250),
+        # North-south arterial crossing 3 tile rows
+        "ns_s": (48.1200, 11.5750),
+        "ns_n": (48.1600, 11.5750),
+        # Eastern parallel arterial + cross-tile loop
+        "en_n": (48.1600, 11.6000),
+        "es_s": (48.1200, 11.6250),
+    }
+
+    # Verify the highway genuinely spans 4 distinct z=14 tiles
+    hw_tiles = {
+        (
+            int(math.floor(_lonlat_to_tile_f(lon, lat, 14)[0])),
+            int(math.floor(_lonlat_to_tile_f(lon, lat, 14)[1])),
+        )
+        for cid, (lat, lon) in nodes.items()
+        if cid.startswith("hw_")
+    }
+    assert len(hw_tiles) >= 3
+
+    # Each segment: (id, cls, cids_and_at, access_list, speed_list, name)
+    # Note: hw_long is ONE segment spanning 4 connectors across 3+ tiles!
+    raw_segs = [
+        (
+            "hw_long",
+            "motorway",
+            [("hw_0", 0.0), ("hw_1", 1.0 / 3.0), ("hw_2", 2.0 / 3.0), ("hw_3", 1.0)],
+            None,
+            [{"max_speed": {"value": 130.0, "unit": "km/h"}, "when": None, "between": None}],
+            "A99 Ring",
+        ),
+        (
+            "ns_partial_speed",
+            "primary",
+            [("ns_s", 0.0), ("hw_1", 0.5), ("ns_n", 1.0)],
+            # Partial-between access restriction MUST be ignored by both DuckDB & PMTiles
+            [
+                {
+                    "access_type": "denied",
+                    "when": {"heading": None, "mode": ["motor_vehicle"]},
+                    "between": [0.6, 0.7],
+                }
+            ],
+            # Partial-between 5 km/h zone MUST be ignored -> falls back to primary class speed
+            [
+                {"max_speed": {"value": 30.0, "unit": "km/h"}, "when": None, "between": [0.0, 0.6]},
+                {"max_speed": {"value": 5.0, "unit": "km/h"}, "when": None, "between": [0.6, 1.0]},
+            ],
+            "Leopoldstr",
+        ),
+        (
+            "north_oneway",
+            "secondary",
+            [("ns_n", 0.0), ("en_n", 1.0)],
+            [
+                {
+                    "access_type": "denied",
+                    "when": {"heading": "backward", "mode": None},
+                    "between": None,
+                }
+            ],
+            [{"max_speed": {"value": 50.0, "unit": "mph"}, "when": None, "between": None}],
+            "Nordring",
+        ),
+        (
+            "east_drop",
+            "secondary",
+            [("en_n", 0.0), ("hw_2", 1.0)],
+            None,
+            None,
+            "Ostspange",
+        ),
+        (
+            "south_spur",
+            "tertiary",
+            [("hw_3", 0.0), ("es_s", 1.0)],
+            None,
+            [{"max_speed": {"value": 60.0, "unit": "km/h"}, "when": None, "between": [0.0, 1.0]}],
+            "Sudspange",
+        ),
+    ]
+
+    # 1. Write identical dataset to a real DuckDB GeoParquet file
+    pq_path = tmp_path / "transport_boundary.parquet"
+    con = duckdb.connect()
+    con.execute(
+        """
+        CREATE TABLE segs (
+            id VARCHAR,
+            subtype VARCHAR,
+            geometry BLOB,
+            bbox STRUCT(xmin DOUBLE, ymin DOUBLE, xmax DOUBLE, ymax DOUBLE),
+            class VARCHAR,
+            subclass VARCHAR,
+            connectors STRUCT(connector_id VARCHAR, "at" DOUBLE)[],
+            speed_limits STRUCT(
+                max_speed STRUCT("value" DOUBLE, unit VARCHAR),
+                "when" STRUCT(heading VARCHAR, "mode" VARCHAR[]),
+                "between" DOUBLE[]
+            )[],
+            access_restrictions STRUCT(
+                access_type VARCHAR,
+                "when" STRUCT(heading VARCHAR, "mode" VARCHAR[]),
+                "between" DOUBLE[]
+            )[],
+            names STRUCT("primary" VARCHAR)
+        )
+        """
+    )
+    for sid, cls, cids_at, access_list, speed_list, pname in raw_segs:
+        pts_ll = [nodes[cid] for cid, _ in cids_at]
+        lons = [lo for _, lo in pts_ll]
+        lats = [la for la, _ in pts_ll]
+        con.execute(
+            "INSERT INTO segs VALUES (?, 'road', ?, ?, ?, NULL, ?, ?, ?, ?)",
+            [
+                sid,
+                _wkb_linestring(pts_ll),
+                {"xmin": min(lons), "ymin": min(lats), "xmax": max(lons), "ymax": max(lats)},
+                cls,
+                [{"connector_id": cid, "at": float(at)} for cid, at in cids_at],
+                speed_list,
+                access_list,
+                {"primary": pname},
+            ],
+        )
+    con.execute(f"COPY segs TO '{pq_path}' (FORMAT PARQUET)")
+    con.close()
+
+    # 2. Encode the exact same multi-tile network into PMTiles v3 (duplicating
+    # crossing segments into every touched z=14 tile just like Overture MVT!)
+    pm_segments = []
+    for sid, cls, cids_at, access_list, speed_list, pname in raw_segs:
+        cids = [cid for cid, _ in cids_at]
+        mid_pts = [nodes[cid] for cid in cids[1:-1]]
+        acc_json = (
+            json.dumps(
+                [{k: v for k, v in e.items() if v is not None} for e in access_list],
+                separators=(",", ":"),
+            )
+            if access_list
+            else None
+        )
+        spd_json = (
+            json.dumps(
+                [{k: v for k, v in e.items() if v is not None} for e in speed_list],
+                separators=(",", ":"),
+            )
+            if speed_list
+            else None
+        )
+        pm_segments.append((sid, cls, cids, mid_pts, acc_json, spd_json, pname))
+
+    # Custom encoder preserving exact interior `at` fractions on multi-connector segments
+    z = 14
+    tile_conns: dict[tuple[int, int], list[tuple[int, list[int], dict]]] = {}
+    tile_segs: dict[tuple[int, int], list[tuple[int, list[int], dict]]] = {}
+    for cid, (lat, lon) in nodes.items():
+        xf, yf = _lonlat_to_tile_f(lon, lat, z)
+        tx, ty = int(math.floor(xf)), int(math.floor(yf))
+        px, py = _lonlat_to_px(lon, lat, z, tx, ty)
+        tile_conns.setdefault((tx, ty), []).append((1, _encode_mvt_point(px, py), {"id": cid}))
+
+    for (sid, cls, cids_at, _acc, _spd, pname), (_s, _c, _ci, _m, acc_json, spd_json, _p) in zip(
+        raw_segs, pm_segments
+    ):
+        pts_ll = [nodes[cid] for cid, _ in cids_at]
+        touched = {
+            (
+                int(math.floor(_lonlat_to_tile_f(lon, lat, z)[0])),
+                int(math.floor(_lonlat_to_tile_f(lon, lat, z)[1])),
+            )
+            for lat, lon in pts_ll
+        }
+        props = {
+            "id": sid,
+            "subtype": "road",
+            "class": cls,
+            "connectors": json.dumps(
+                [{"connector_id": cid, "at": at} for cid, at in cids_at], separators=(",", ":")
+            ),
+            "@name": pname,
+        }
+        if acc_json:
+            props["access_restrictions"] = acc_json
+        if spd_json:
+            props["speed_limits"] = spd_json
+        for tx, ty in touched:
+            px_pts = [_lonlat_to_px(lon, lat, z, tx, ty) for lat, lon in pts_ll]
+            tile_segs.setdefault((tx, ty), []).append((2, _encode_mvt_linestring(px_pts), props))
+
+    raw_tiles = {}
+    for tx, ty in set(tile_conns) | set(tile_segs):
+        blob = b""
+        if (tx, ty) in tile_conns:
+            blob += _encode_mvt_layer("connector", tile_conns[(tx, ty)])
+        if (tx, ty) in tile_segs:
+            blob += _encode_mvt_layer("segment", tile_segs[(tx, ty)])
+        raw_tiles[(z, tx, ty)] = blob
+    archive, root_bytes = _build_pmtiles_v3(raw_tiles, max_z=z)
+
+    # 3. Compare DuckDB (routing.py reading the real Parquet file) vs Rust PMTiles
+    monkeypatch.setenv("PLACEROOT_PMTILES", "0")
+    routing.set_data_path(str(pq_path))
+    routing.clear_graph_cache()
+    srv = _RangeServer({"boundary.pmtiles": archive})
+    try:
+        db_graph = routing.build_graph(48.1400, 11.5875, 10_000.0, mode="drive")
+        db_route = routing.route(
+            nodes["ns_s"][0],
+            nodes["ns_s"][1],
+            nodes["es_s"][0],
+            nodes["es_s"][1],
+            mode="drive",
+        )
+        db_iso = routing.isochrone(nodes["hw_0"][0], nodes["hw_0"][1], 4, mode="drive")
+
+        url = srv.url("boundary.pmtiles")
+        pm_built = native.pmtiles_build_graph(
+            url,
+            root_bytes,
+            48.1400,
+            11.5875,
+            10_000.0,
+            sorted(routing._excluded_classes_for("drive", ())),
+            "drive",
+            True,
+            True,
+            str(tmp_path),
+            400,
+        )
+        assert pm_built is not None
+        assert set(pm_built[0]) == set(db_graph.coords.keys())
+        assert pm_built[-1] is False
+
+        pm_route = native.pmtiles_route(
+            url,
+            root_bytes,
+            nodes["ns_s"][0],
+            nodes["ns_s"][1],
+            nodes["es_s"][0],
+            nodes["es_s"][1],
+            10_000.0,
+            sorted(routing._excluded_classes_for("drive", ())),
+            "drive",
+            True,
+            True,
+            1.0,
+            str(tmp_path),
+            400,
+            want_path=True,
+            want_shapes=True,
+        )
+        assert pm_route is not None
+        pm_dur, pm_dist, _ = pm_route
+        assert abs(pm_dist - db_route["distance_m"]) / db_route["distance_m"] < 0.005
+        assert abs(pm_dur - db_route["duration_s"]) / db_route["duration_s"] < 0.005
+
+        pm_iso = native.pmtiles_isochrone(
+            url,
+            root_bytes,
+            nodes["hw_0"][0],
+            nodes["hw_0"][1],
+            10_000.0,
+            sorted(routing._excluded_classes_for("drive", ())),
+            "drive",
+            True,
+            True,
+            240.0,
+            1.0,
+            str(tmp_path),
+            400,
+        )
+        assert pm_iso is not None
+        _tot, pm_reached, pm_max_r, _coords, pm_trunc = pm_iso
+        assert pm_trunc is False
+        assert pm_reached == db_iso["stats"]["reachable_nodes"]
+        assert abs(pm_max_r - db_iso["stats"]["max_radius_m"]) / max(pm_max_r, 1.0) < 0.005
+    finally:
+        srv.close()
+        routing.set_data_path(None)
+        routing.clear_graph_cache()
+
+
+# ---------------------------------------------------------------------------
+# 5. Live Overture PMTiles vs DuckDB parity (opt-in: `pytest -m live`)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.live
+def test_live_overture_pmtiles_vs_duckdb_parity(monkeypatch, tmp_path: Path):
+    """End-to-end parity check on live Overture S3 data (PMTiles vs DuckDB)
+    covering accent-folded places, a multi-tile route, and a 10m European motorway
+    isochrone. Skipped in offline CI; run with `pytest -m live`."""
+    from placeroot import overture
+
+    monkeypatch.setenv("PLACEROOT_CACHE", "on")
+    monkeypatch.delenv("PLACEROOT_DATA_PATH", raising=False)
+    routing.set_data_path(None)
+    overture.set_data_path(None)
+
+    def _run_pair(fn):
+        results = {}
+        for pm in ("1", "0"):
+            monkeypatch.setenv("PLACEROOT_PMTILES", pm)
+            monkeypatch.setenv("PLACEROOT_CACHE_DIR", str(tmp_path / f"pm_{pm}"))
+            routing.clear_graph_cache()
+            results[pm] = fn()
+        return results["1"], results["0"]
+
+    # 1a. Category places search in Paris: exact set parity between PMTiles & DuckDB
+    pm_coffee, db_coffee = _run_pair(
+        lambda: overture.find_places(
+            48.8566, 2.3522, radius_m=250, category="coffee_shop", limit=20
+        )
+    )
+    assert pm_coffee and db_coffee
+    pm_ids = {r["id"] for r in pm_coffee}
+    db_ids = {r["id"] for r in db_coffee}
+    # Allow <= 1 edge-of-circle quantization difference at 250 m (~0.4 m MVT pixel)
+    assert len(pm_ids & db_ids) >= min(len(pm_ids), len(db_ids)) - 1
+
+    # 1b. Accent-folded places search in Paris: PMTiles finds "Café ..." AND covers ASCII hits
+    pm_cafe, db_cafe = _run_pair(
+        lambda: overture.find_places(48.8566, 2.3522, radius_m=200, name="Cafe", limit=50)
+    )
+    assert any("café" in (r["name"] or "").lower() for r in pm_cafe)
+    assert {r["id"] for r in db_cafe}.issubset({r["id"] for r in pm_cafe})
+
+    # 2. Multi-tile driving route (Seattle -> Bellevue across ~10 z=14 tiles)
+    # Connector-chord length vs full curved-ramp polyline arc-length stays within ~3-5%.
+    pm_rt, db_rt = _run_pair(
+        lambda: routing.route(47.6062, -122.3321, 47.6101, -122.2015, mode="drive")
+    )
+    assert abs(pm_rt["distance_m"] - db_rt["distance_m"]) / db_rt["distance_m"] < 0.05
+    assert abs(pm_rt["duration_s"] - db_rt["duration_s"]) / db_rt["duration_s"] < 0.05
+
+    # 3. 10-minute Munich Autobahn drive isochrone across dozens of z=14 tiles
+    pm_iso, db_iso = _run_pair(lambda: routing.isochrone(48.1372, 11.5756, 10, mode="drive"))
+    assert pm_iso["stats"].get("graph_truncated") is None
+    assert (
+        abs(pm_iso["stats"]["max_radius_m"] - db_iso["stats"]["max_radius_m"])
+        / db_iso["stats"]["max_radius_m"]
+        < 0.02
+    )

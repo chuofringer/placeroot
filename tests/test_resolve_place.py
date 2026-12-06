@@ -1319,3 +1319,47 @@ def test_resolve_place_restores_previous_skip_flags(monkeypatch):
     finally:
         _det._SKIP_AUTOWARM.active = False
         _det._SKIP_PLACES_FALLBACK.active = False
+
+
+def test_resolve_place_fast_path_does_not_short_circuit_on_prefix_over_exact(monkeypatch):
+    """PMTiles Fast Path 2 must only short-circuit on an exact match inside the
+    probe margin, so a nearby prefix match never shadows an exact match farther out."""
+    from placeroot import pmtiles
+
+    _no_session_state(monkeypatch)
+    monkeypatch.setattr(pmtiles, "enabled", lambda: True)
+    monkeypatch.setattr(geocode, "_local_divisions_table", lambda: None)
+
+    ref_lat, ref_lon = 27.1767, 78.0081  # Agra center
+    prefix_near = _place("Taj Mahal Tour Trips", 27.1800, 78.0100, category="travel_agency")
+    exact_far = _place("Taj Mahal", 27.1751, 78.0421, category="landmark")  # ~3.4 km away
+
+    def fake_geocode(query, limit=5, lang=None, near=None, **kw):
+        if query == "Agra":
+            return [
+                {
+                    "id": "agra-in",
+                    "name": "Agra",
+                    "type": "locality",
+                    "lat": ref_lat,
+                    "lon": ref_lon,
+                    "rank_score": 1.075,
+                }
+            ]
+        return []
+
+    seen_radii = []
+
+    def fake_find_places(lat, lon, radius_m=1000, name=None, **kw):
+        seen_radii.append(radius_m)
+        if radius_m <= 2000:
+            return [prefix_near]
+        return [prefix_near, exact_far]
+
+    monkeypatch.setattr(geocode, "geocode", fake_geocode)
+    monkeypatch.setattr(overture, "find_places", fake_find_places)
+
+    results = geocode.resolve_place("Taj Mahal, Agra", limit=3)
+    assert results and results[0]["name"] == "Taj Mahal"
+    assert results[0]["match"] == "exact"
+    assert 6000 in seen_radii
