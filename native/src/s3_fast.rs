@@ -2,20 +2,24 @@
 //!
 //! Fetches only the row groups whose `bbox` statistics intersect a query box
 //! over a shared HTTP/2 connection pool (with hedged retries against S3 tail
-//! stalls) and materializes them into a sparse local Parquet file at their
-//! original byte offsets. DuckDB then reads the local file in milliseconds
-//! with zero SQL changes, zero Thrift footer rewriting, and zero decompression
-//! overhead in Rust.
+//! stalls) and packs them into a compact, standalone local Parquet file with a
+//! rewritten Thrift footer. DuckDB then reads the local file in milliseconds
+//! with zero SQL changes, zero sparse-file holes (safe on Windows NTFS), zero
+//! unfetched row groups in the footer, and zero page decompression in Rust.
 
-use parquet::file::metadata::ParquetMetaDataReader;
+use parquet::file::metadata::{
+    ColumnChunkMetaData, FileMetaData, ParquetMetaData, ParquetMetaDataReader,
+    ParquetMetaDataWriter, RowGroupMetaData,
+};
 use parquet::file::statistics::Statistics;
+use parquet::schema::types::{SchemaDescriptor, Type};
 use reqwest::Client;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::runtime::Runtime;
 
@@ -238,7 +242,9 @@ async fn get_footer(
             let ok = f.write_all(&file_size.to_le_bytes()).is_ok()
                 && f.write_all(&footer_all).is_ok();
             if ok {
-                let _ = fs::rename(&tmp, &meta_path);
+                if fs::rename(&tmp, &meta_path).is_err() {
+                    let _ = fs::remove_file(&tmp);
+                }
             } else {
                 let _ = fs::remove_file(&tmp);
             }
@@ -264,9 +270,9 @@ fn stat_max_f64(stats: &Statistics) -> Option<f64> {
     }
 }
 
-/// Inspect Parquet metadata and return (matching_rg_ids, coalesced_byte_ranges).
+/// Inspect Parquet metadata and return `(metadata, matching_rg_ids, coalesced_byte_ranges)`.
 /// When `columns` is Some, only column chunks whose top-level column name is in
-/// `columns` are fetched (unused columns remain 0-byte sparse holes).
+/// `columns` are fetched and included in the rewritten compact Parquet schema.
 fn intersecting_rg_ranges(
     footer_all: &[u8],
     xmin: f64,
@@ -274,7 +280,7 @@ fn intersecting_rg_ranges(
     xmax: f64,
     ymax: f64,
     columns: Option<&[String]>,
-) -> Result<(Vec<usize>, Vec<(u64, u64)>), String> {
+) -> Result<(ParquetMetaData, Vec<usize>, Vec<(u64, u64)>), String> {
     if footer_all.len() < 8 {
         return Err("footer too short".to_string());
     }
@@ -362,13 +368,190 @@ fn intersecting_rg_ranges(
         coalesced.push((s, e));
     }
 
-    Ok((matching_rgs, coalesced))
+    Ok((metadata, matching_rgs, coalesced))
+}
+
+fn slice_from_fetched<'a>(
+    fetched: &'a [(u64, Vec<u8>)],
+    start: u64,
+    len: usize,
+) -> Result<&'a [u8], String> {
+    let end = start
+        .checked_add(len as u64)
+        .ok_or_else(|| "column byte range overflow".to_string())?;
+    for (rs, data) in fetched {
+        let re = rs + data.len() as u64;
+        if *rs <= start && end <= re {
+            let off = (start - *rs) as usize;
+            return Ok(&data[off..off + len]);
+        }
+    }
+    Err(format!(
+        "fetched ranges missing column bytes {start}..{end}"
+    ))
+}
+
+/// Write a compact, non-sparse standalone Parquet file containing ONLY `rg_ids`
+/// (and only `columns` if specified), with updated Thrift page offsets and
+/// out-of-band index offsets cleared.
+fn write_compact_parquet(
+    tmp_path: &Path,
+    metadata: &ParquetMetaData,
+    rg_ids: &[usize],
+    columns: Option<&[String]>,
+    fetched: &[(u64, Vec<u8>)],
+) -> Result<(), String> {
+    let orig_file_meta = metadata.file_metadata();
+    let (new_schema_descr, new_kv_meta) = if let Some(wanted) = columns {
+        let orig_schema = orig_file_meta.schema();
+        let kept_fields: Vec<Arc<Type>> = orig_schema
+            .get_fields()
+            .iter()
+            .filter(|f| wanted.iter().any(|w| w == f.name()))
+            .cloned()
+            .collect();
+        if kept_fields.is_empty() {
+            return Err("no matching columns in schema".to_string());
+        }
+        let pruned_root = Type::group_type_builder(orig_schema.name())
+            .with_fields(kept_fields)
+            .build()
+            .map_err(|e| format!("build pruned schema: {e}"))?;
+        let keep_geo = wanted.iter().any(|w| w == "geometry");
+        let kv = orig_file_meta.key_value_metadata().map(|kvs| {
+            kvs.iter()
+                .filter(|kv| kv.key != "ARROW:schema" && (keep_geo || kv.key != "geo"))
+                .cloned()
+                .collect()
+        });
+        (Arc::new(SchemaDescriptor::new(Arc::new(pruned_root))), kv)
+    } else {
+        (
+            orig_file_meta.schema_descr_ptr(),
+            orig_file_meta.key_value_metadata().cloned(),
+        )
+    };
+
+    let f = File::create(tmp_path).map_err(|e| format!("create tmp: {e}"))?;
+    let mut writer = BufWriter::new(f);
+    writer
+        .write_all(b"PAR1")
+        .map_err(|e| format!("write PAR1: {e}"))?;
+    let mut cur_offset: u64 = 4;
+
+    let mut new_rgs: Vec<RowGroupMetaData> = Vec::with_capacity(rg_ids.len());
+    for (new_rg_idx, &orig_rg_idx) in rg_ids.iter().enumerate() {
+        let orig_rg = metadata.row_group(orig_rg_idx);
+        let new_rg_start = cur_offset;
+        let mut new_cols: Vec<ColumnChunkMetaData> =
+            Vec::with_capacity(new_schema_descr.num_columns());
+        let mut new_col_idx = 0usize;
+        let mut total_uncompressed: i64 = 0;
+
+        for col in orig_rg.columns() {
+            if let Some(wanted) = columns {
+                let keep = col
+                    .column_path()
+                    .parts()
+                    .first()
+                    .is_some_and(|top| wanted.iter().any(|w| w == top));
+                if !keep {
+                    continue;
+                }
+            }
+            if new_col_idx >= new_schema_descr.num_columns() {
+                return Err("column count mismatch while rewriting parquet".to_string());
+            }
+            let orig_data_off = col.data_page_offset() as u64;
+            let orig_dict_off = match col.dictionary_page_offset() {
+                Some(d) if d > 0 && (d as u64) < orig_data_off => Some(d as u64),
+                _ => None,
+            };
+            let col_start = orig_dict_off.unwrap_or(orig_data_off);
+            let col_len = col.compressed_size() as usize;
+            let chunk_bytes = slice_from_fetched(fetched, col_start, col_len)?;
+            writer
+                .write_all(chunk_bytes)
+                .map_err(|e| format!("write chunk: {e}"))?;
+
+            let new_col_start = cur_offset;
+            cur_offset += col_len as u64;
+            let delta = new_col_start as i64 - col_start as i64;
+            let new_data_off = col.data_page_offset() + delta;
+            let new_dict_off = col.dictionary_page_offset().and_then(|d| {
+                if d > 0
+                    && (d as u64) >= col_start
+                    && (d as u64) < col_start + col_len as u64
+                {
+                    Some(d + delta)
+                } else {
+                    None
+                }
+            });
+
+            let mut thrift_col = col.to_thrift();
+            thrift_col.file_path = None;
+            thrift_col.file_offset = new_col_start as i64;
+            thrift_col.offset_index_offset = None;
+            thrift_col.offset_index_length = None;
+            thrift_col.column_index_offset = None;
+            thrift_col.column_index_length = None;
+            if let Some(ref mut meta) = thrift_col.meta_data {
+                meta.data_page_offset = new_data_off;
+                meta.dictionary_page_offset = new_dict_off;
+                meta.index_page_offset = None;
+                meta.bloom_filter_offset = None;
+                meta.bloom_filter_length = None;
+            }
+            let new_col =
+                ColumnChunkMetaData::from_thrift(new_schema_descr.column(new_col_idx), thrift_col)
+                    .map_err(|e| format!("rebuild column metadata: {e}"))?;
+            total_uncompressed += col.uncompressed_size();
+            new_col_idx += 1;
+            new_cols.push(new_col);
+        }
+
+        if new_col_idx != new_schema_descr.num_columns() {
+            return Err(format!(
+                "rewritten row group column count mismatch: {new_col_idx} != {}",
+                new_schema_descr.num_columns()
+            ));
+        }
+
+        let new_rg = RowGroupMetaData::builder(new_schema_descr.clone())
+            .set_column_metadata(new_cols)
+            .set_num_rows(orig_rg.num_rows())
+            .set_total_byte_size(total_uncompressed)
+            .set_ordinal(new_rg_idx as i16)
+            .set_file_offset(new_rg_start as i64)
+            .build()
+            .map_err(|e| format!("rebuild row group metadata: {e}"))?;
+        new_rgs.push(new_rg);
+    }
+
+    let total_rows: i64 = new_rgs.iter().map(|rg| rg.num_rows()).sum();
+    let new_file_meta = FileMetaData::new(
+        orig_file_meta.version(),
+        total_rows,
+        orig_file_meta.created_by().map(str::to_string),
+        new_kv_meta,
+        new_schema_descr,
+        None,
+    );
+    let new_metadata = ParquetMetaData::new(new_file_meta, new_rgs);
+    ParquetMetaDataWriter::new(&mut writer, &new_metadata)
+        .finish()
+        .map_err(|e| format!("write compact parquet footer: {e}"))?;
+    writer
+        .flush()
+        .map_err(|e| format!("flush compact parquet: {e}"))?;
+    Ok(())
 }
 
 struct FilePlan {
     https_url: String,
-    file_size: u64,
-    footer_all: Vec<u8>,
+    metadata: ParquetMetaData,
+    rg_ids: Vec<usize>,
     slice_path: PathBuf,
     ranges: Vec<(u64, u64)>,
 }
@@ -423,8 +606,8 @@ async fn fetch_sparse_slices_async(
 
     for t in footer_tasks {
         let (https_url, file_hash, res) = t.await.map_err(|e| format!("join error: {e}"))?;
-        let (file_size, footer_all) = res?;
-        let (rg_ids, ranges) =
+        let (_file_size, footer_all) = res?;
+        let (metadata, rg_ids, ranges) =
             intersecting_rg_ranges(&footer_all, xmin, ymin, xmax, ymax, columns.as_deref())?;
         if rg_ids.is_empty() {
             continue;
@@ -434,7 +617,7 @@ async fn fetch_sparse_slices_async(
             .map(|id| id.to_string())
             .collect::<Vec<_>>()
             .join("_");
-        let slice_key = sha256_hex16(&format!("{rg_key}:{cols_sig}"));
+        let slice_key = sha256_hex16(&format!("v2:{rg_key}:{cols_sig}"));
         let slice_path = slices_dir.join(format!("{file_hash}_{slice_key}.parquet"));
         if !slice_path.exists() {
             for (s, e) in &ranges {
@@ -443,8 +626,8 @@ async fn fetch_sparse_slices_async(
         }
         plans.push(FilePlan {
             https_url,
-            file_size,
-            footer_all,
+            metadata,
+            rg_ids,
             slice_path,
             ranges,
         });
@@ -478,13 +661,14 @@ async fn fetch_sparse_slices_async(
         }
     }
 
-    let mut per_plan_chunks: Vec<Vec<(u64, Vec<u8>)>> = (0..plans.len()).map(|_| Vec::new()).collect();
+    let mut per_plan_chunks: Vec<Vec<(u64, Vec<u8>)>> =
+        (0..plans.len()).map(|_| Vec::new()).collect();
     for t in fetch_tasks {
         let (plan_idx, offset, data) = t.await.map_err(|e| format!("join error: {e}"))??;
         per_plan_chunks[plan_idx].push((offset, data));
     }
 
-    // Phase 3: materialize each missing sparse Parquet file atomically
+    // Phase 3: materialize each missing compact Parquet slice atomically
     let mut out_paths = Vec::with_capacity(plans.len());
     for (plan_idx, plan) in plans.into_iter().enumerate() {
         if !plan.slice_path.exists() {
@@ -495,31 +679,23 @@ async fn fetch_sparse_slices_async(
                 std::process::id(),
             );
             let tmp_path = slices_dir.join(tmp_name);
-            let write_res = (|| -> Result<(), String> {
-                let mut f = File::create(&tmp_path).map_err(|e| format!("create tmp: {e}"))?;
-                f.set_len(plan.file_size)
-                    .map_err(|e| format!("set_len sparse: {e}"))?;
-                f.seek(SeekFrom::Start(0))
-                    .map_err(|e| format!("seek 0: {e}"))?;
-                f.write_all(b"PAR1").map_err(|e| format!("write PAR1: {e}"))?;
-                for (off, bytes) in &per_plan_chunks[plan_idx] {
-                    f.seek(SeekFrom::Start(*off))
-                        .map_err(|e| format!("seek {off}: {e}"))?;
-                    f.write_all(bytes).map_err(|e| format!("write chunk: {e}"))?;
-                }
-                let footer_off = plan.file_size - plan.footer_all.len() as u64;
-                f.seek(SeekFrom::Start(footer_off))
-                    .map_err(|e| format!("seek footer: {e}"))?;
-                f.write_all(&plan.footer_all)
-                    .map_err(|e| format!("write footer: {e}"))?;
-                Ok(())
-            })();
+            let write_res = write_compact_parquet(
+                &tmp_path,
+                &plan.metadata,
+                &plan.rg_ids,
+                columns.as_deref(),
+                &per_plan_chunks[plan_idx],
+            );
             if let Err(e) = write_res {
                 let _ = fs::remove_file(&tmp_path);
                 return Err(e);
             }
-            fs::rename(&tmp_path, &plan.slice_path)
-                .map_err(|e| format!("rename sparse parquet: {e}"))?;
+            if let Err(e) = fs::rename(&tmp_path, &plan.slice_path) {
+                let _ = fs::remove_file(&tmp_path);
+                if !plan.slice_path.exists() {
+                    return Err(format!("rename compact parquet: {e}"));
+                }
+            }
         }
         out_paths.push(plan.slice_path.to_string_lossy().into_owned());
     }

@@ -7,6 +7,55 @@ from placeroot import geo
 
 _pkg = _sys.modules["placeroot.geocode"]
 
+# Minimum subtype-adjusted rank_score lead required for a comma-separated
+# trailing locality ("Place, City") to dominate a namesake city elsewhere:
+# in _rank_score, population contributes log10(pop + 1) / 140, so a >= 5x
+# population lead corresponds to log10(5) / 140 ≈ 0.005.
+_COMMA_LOCALITY_MIN_SCORE_LEAD = 0.005
+_COMMA_LOCALITY_SAME_METRO_M = 25_000.0
+
+
+def _unambiguous_comma_locality(hits: list[dict], rhs: str) -> dict | None:
+    """Return top locality hit iff `rhs` unambiguously names a single city.
+
+    Rejects region/country/county qualifiers ("Springfield, Illinois", "Travis
+    County, TX"), fuzzy corrections, non-exact matches, and ambiguous city
+    namesakes ("Main St, Springfield") unless the top city dominates every
+    other namesake outside its 25 km metro by >= 5x population.
+    """
+    if not hits:
+        return None
+    top = hits[0]
+    if top.get("type") not in ("locality", "localadmin") or top.get("matched_by") == "fuzzy":
+        return None
+    top_name = top.get("matched_name") or top.get("name") or ""
+    if _pkg._match_tier(top_name, rhs) < 3:
+        return None
+
+    other_locs = [
+        h
+        for h in hits[1:]
+        if h.get("type") in ("locality", "localadmin")
+        and h.get("matched_by") != "fuzzy"
+        and _pkg._match_tier(h.get("matched_name") or h.get("name") or "", rhs) == 3
+        and geo.haversine_m(top["lat"], top["lon"], h["lat"], h["lon"])
+        > _COMMA_LOCALITY_SAME_METRO_M
+    ]
+    if not other_locs:
+        return top
+
+    runner = other_locs[0]
+    top_pop = top.get("population")
+    runner_pop = runner.get("population")
+    if top_pop is not None and runner_pop is not None:
+        return top if top_pop >= 5 * runner_pop else None
+
+    top_adj = (top.get("rank_score") or 0.0) - _pkg._SUBTYPE_WEIGHT.get(top.get("type"), 0) * 0.01
+    runner_adj = (runner.get("rank_score") or 0.0) - _pkg._SUBTYPE_WEIGHT.get(
+        runner.get("type"), 0
+    ) * 0.01
+    return top if (top_adj - runner_adj) >= _COMMA_LOCALITY_MIN_SCORE_LEAD else None
+
 
 def resolve_place(
     query: str,
@@ -200,9 +249,10 @@ def _resolve_place_impl(
         elif "," in query:
             # Comma-separated "Place, City" where City isn't in the small
             # bundled _KNOWN_CITIES table (e.g. "Taj Mahal, Agra"): resolve the
-            # trailing token only when it names a locality/localadmin so
-            # division+region qualifiers ("Springfield, Illinois", "Travis
-            # County, TX") stay untouched.
+            # trailing token only when it unambiguously names a single dominant
+            # locality/localadmin so division+region qualifiers ("Springfield,
+            # Illinois", "Travis County, TX") and ambiguous city names ("Main St,
+            # Springfield") stay untouched.
             lhs, rhs = query.rsplit(",", 1)
             lhs, rhs = lhs.strip(), rhs.strip()
             if (
@@ -211,20 +261,20 @@ def _resolve_place_impl(
                 and len(rhs.split()) <= 3
                 and rhs.lower() not in _pkg._GENERIC_PLACE_WORDS
             ):
+                prev_skip_aw = getattr(_det._SKIP_AUTOWARM, "active", False)
                 _det._SKIP_AUTOWARM.active = True
                 try:
                     c_hits = _pkg.geocode(rhs, limit=5, **country_kw)
                 except (_pkg.overture.UpstreamUnavailable, _pkg.overture.SchemaDegraded):
                     c_hits = []
                 finally:
-                    _det._SKIP_AUTOWARM.active = False
-                if c_hits:
-                    pin = _pkg._pick_city_hint_row(c_hits)
-                    if pin.get("type") in ("locality", "localadmin"):
-                        place_query = lhs
-                        city = rhs
-                        near_lat, near_lon = pin["lat"], pin["lon"]
-                        city_bounded = True
+                    _det._SKIP_AUTOWARM.active = prev_skip_aw
+                pin = _unambiguous_comma_locality(c_hits, rhs)
+                if pin is not None:
+                    place_query = lhs
+                    city = rhs
+                    near_lat, near_lon = pin["lat"], pin["lon"]
+                    city_bounded = True
         if not city_bounded and city is None and _pkg._query_is_poi_shaped(query):
             last_city, last_coords = _pkg._last_good(touch=not defer)
             if defer:
@@ -281,13 +331,14 @@ def _resolve_place_impl(
     # test doubles that monkeypatch `geocode` with the pre-#457 signature
     # keep working unchanged; the constraint is opt-in either way.
     if city and near_lat is None and near_lon is None:
+        prev_skip_aw = getattr(_det._SKIP_AUTOWARM, "active", False)
         _det._SKIP_AUTOWARM.active = True
         try:
             hits = _pkg.geocode(city, limit=5, **country_kw)
         except (_pkg.overture.UpstreamUnavailable, _pkg.overture.SchemaDegraded):
             hits = []
         finally:
-            _det._SKIP_AUTOWARM.active = False
+            _det._SKIP_AUTOWARM.active = prev_skip_aw
         if hits:
             pin = _pkg._pick_city_hint_row(hits)
             near_lat, near_lon = pin["lat"], pin["lon"]
@@ -313,6 +364,7 @@ def _resolve_place_impl(
             # Overlap the local divisions lookup with the 2 km PMTiles place probe
             # so dense-city landmarks don't wait serially on both (~1s saved).
             def _run_gc() -> list[dict]:
+                prev_skip_fb = getattr(_det._SKIP_PLACES_FALLBACK, "active", False)
                 _det._SKIP_PLACES_FALLBACK.active = True
                 try:
                     return _pkg.geocode(
@@ -323,7 +375,7 @@ def _resolve_place_impl(
                         **country_kw,
                     )
                 finally:
-                    _det._SKIP_PLACES_FALLBACK.active = False
+                    _det._SKIP_PLACES_FALLBACK.active = prev_skip_fb
 
             def _run_pm() -> list[dict] | None:
                 try:
@@ -344,6 +396,7 @@ def _resolve_place_impl(
                 geocode_hits = f_gc.result()
                 prefetched_pm_2k = f_pm.result()
         else:
+            prev_skip_fb = getattr(_det._SKIP_PLACES_FALLBACK, "active", False)
             if skip_fb:
                 _det._SKIP_PLACES_FALLBACK.active = True
             try:
@@ -356,7 +409,7 @@ def _resolve_place_impl(
                 )
             finally:
                 if skip_fb:
-                    _det._SKIP_PLACES_FALLBACK.active = False
+                    _det._SKIP_PLACES_FALLBACK.active = prev_skip_fb
         geocode_hits = [
             r
             for r in geocode_hits
@@ -569,6 +622,7 @@ def _resolve_place_impl(
             from placeroot import pmtiles as _pmtiles
 
             if _pmtiles.enabled():
+
                 def _covers_split(name: str) -> bool:
                     return split_cover_tokens is None or _pkg._fuzzy_place_covers_query(
                         name, split_cover_tokens
@@ -577,18 +631,14 @@ def _resolve_place_impl(
                 if any(
                     r["type"] == "place"
                     and r.get("name")
-                    and geocode_place_labels.get(r["id"]) in ("exact", "prefix", "contains")
+                    and geocode_place_labels.get(r["id"]) in ("exact", "prefix")
                     and _covers_split(r["name"])
                     and geo.haversine_m(ref_lat, ref_lon, r["lat"], r["lon"]) <= 6500.0
                     for r in geocode_hits
                 ):
                     pm_confident_hit = True
                 else:
-                    probe_phrase = (
-                        " ".join(split_cover_tokens)
-                        if split_cover_tokens
-                        else phrase
-                    )
+                    probe_phrase = " ".join(split_cover_tokens) if split_cover_tokens else phrase
                     if probe_phrase:
                         for probe_r in (2000, 6000):
                             if (
@@ -612,7 +662,7 @@ def _resolve_place_impl(
                                 and _pkg._best_place_label(
                                     r["name"], query, query_alternates, context_words
                                 )
-                                in ("exact", "prefix", "contains")
+                                in ("exact", "prefix")
                                 for r in pm_rows
                             ):
                                 for row in pm_rows:
@@ -623,6 +673,7 @@ def _resolve_place_impl(
                                 break
 
         if not alias_pin_matched and not pm_confident_hit:
+
             def _name_scan(token: str, fuzzy: bool) -> Callable[[], list[dict]]:
                 return lambda: _pkg.overture.find_places(
                     ref_lat,

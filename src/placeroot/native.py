@@ -93,6 +93,7 @@ def pmtiles_build_graph(
     bake_time: bool,
     cache_dir: str,
     max_tiles: int = 100,
+    max_segments: int = 200_000,
 ) -> tuple | None:
     """Build routing graph arrays directly from Overture transportation.pmtiles."""
     if _impl is None or not hasattr(_impl, "pmtiles_build_graph"):
@@ -109,6 +110,7 @@ def pmtiles_build_graph(
         bake_time,
         cache_dir,
         max_tiles,
+        max_segments,
     )
 
 
@@ -126,7 +128,7 @@ def pmtiles_isochrone(
     dijkstra_speed: float,
     cache_dir: str,
     max_tiles: int = 400,
-) -> tuple[int, int, float, list[tuple[float, float]]] | None:
+) -> tuple[int, int, float, list[tuple[float, float]], bool] | None:
     """Compute isochrone reached coordinates directly in Rust over transportation.pmtiles."""
     if _impl is None or not hasattr(_impl, "pmtiles_isochrone"):
         return None

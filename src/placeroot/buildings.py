@@ -262,12 +262,8 @@ def summarize_buildings(
             for f in pm_feats
             if (fl := f[5].get("num_floors")) is not None and isinstance(fl, (int, float))
         ]
-        subtype_counts = Counter(
-            s for f in pm_feats if (s := f[5].get("subtype")) is not None
-        )
-        class_counts = Counter(
-            c for f in pm_feats if (c := f[5].get("class")) is not None
-        )
+        subtype_counts = Counter(s for f in pm_feats if (s := f[5].get("subtype")) is not None)
+        class_counts = Counter(c for f in pm_feats if (c := f[5].get("class")) is not None)
         result = {
             "center": {"lat": lat, "lon": lon},
             "radius_m": eff_radius,

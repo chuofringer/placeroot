@@ -1188,3 +1188,134 @@ def test_stopword_residual_gate_is_untouched(monkeypatch):
         ),
     )
     assert geocode._fallback_anchor("the Met", [], None, None) == (40.7, -73.9, None)
+
+
+def test_comma_locality_pins_unambiguous_city_but_not_ambiguous_or_region(monkeypatch):
+    """Comma split ("Place, City") pins only when City unambiguously names a dominant locality."""
+    from placeroot.geocode._resolve import _unambiguous_comma_locality
+
+    # 1. Single dominant locality (Agra India 1.7M vs Agra Kansas 390): pins to Agra India
+    agra_hits = [
+        {
+            "id": "agra-in",
+            "name": "Agra",
+            "type": "locality",
+            "lat": 27.1767,
+            "lon": 78.0081,
+            "rank_score": 1.075,
+        },
+        {
+            "id": "agra-ks",
+            "name": "Agra",
+            "type": "locality",
+            "lat": 39.7617,
+            "lon": -99.1190,
+            "rank_score": 1.049,
+        },
+    ]
+    pin = _unambiguous_comma_locality(agra_hits, "Agra")
+    assert pin is not None and pin["id"] == "agra-in"
+
+    # 2. Ambiguous city ("Main St, Springfield"): Springfield MO (~169k) vs MA (~155k)
+    springfield_hits = [
+        {
+            "id": "spf-mo",
+            "name": "Springfield",
+            "type": "locality",
+            "lat": 37.2090,
+            "lon": -93.2923,
+            "rank_score": 1.067,
+        },
+        {
+            "id": "spf-ma",
+            "name": "Springfield",
+            "type": "locality",
+            "lat": 42.1015,
+            "lon": -72.5898,
+            "rank_score": 1.067,
+        },
+    ]
+    assert _unambiguous_comma_locality(springfield_hits, "Springfield") is None
+
+    # 3. Region qualifier ("Springfield, Illinois" / "Travis County, TX"): top hit is a region
+    illinois_hits = [
+        {
+            "id": "reg-il",
+            "name": "Illinois",
+            "type": "region",
+            "lat": 40.0,
+            "lon": -89.0,
+            "rank_score": 1.060,
+        },
+        {
+            "id": "loc-il",
+            "name": "Illinois",
+            "type": "locality",
+            "lat": 41.4,
+            "lon": -90.9,
+            "rank_score": 1.030,
+        },
+    ]
+    assert _unambiguous_comma_locality(illinois_hits, "Illinois") is None
+
+    # 4. Same-metro locality + localadmin pair (within 25 km) is NOT treated as ambiguous
+    kyoto_hits = [
+        {
+            "id": "kyoto-city",
+            "name": "Kyoto",
+            "type": "locality",
+            "lat": 35.0116,
+            "lon": 135.7681,
+            "rank_score": 1.073,
+        },
+        {
+            "id": "kyoto-admin",
+            "name": "Kyoto",
+            "type": "localadmin",
+            "lat": 35.0200,
+            "lon": 135.7600,
+            "rank_score": 1.063,
+        },
+    ]
+    pin_kyoto = _unambiguous_comma_locality(kyoto_hits, "Kyoto")
+    assert pin_kyoto is not None and pin_kyoto["id"] == "kyoto-city"
+
+    # 5. End-to-end: resolve_place("Main St, Springfield") does NOT pin to Springfield MO
+    _no_session_state(monkeypatch)
+    seen_queries = []
+
+    def fake_geocode(query, limit=5, lang=None, near=None, **kw):
+        seen_queries.append((query, near))
+        if query == "Springfield":
+            return springfield_hits
+        return []
+
+    monkeypatch.setattr(geocode, "geocode", fake_geocode)
+    monkeypatch.setattr(overture, "find_places", lambda *a, **k: [])
+    monkeypatch.setattr(geocode, "_local_divisions_table", lambda: None)
+    monkeypatch.setattr(geocode, "_query_places_fallback", lambda *a, **k: [])
+
+    geocode.resolve_place("Main St, Springfield", limit=3)
+    # After checking rhs="Springfield" (ambiguous), resolve_place must search the full
+    # query without fabricating a near=(Springfield MO) pin.
+    assert ("Main St, Springfield", None) in seen_queries
+
+
+def test_resolve_place_restores_previous_skip_flags(monkeypatch):
+    """Nested _SKIP_AUTOWARM and _SKIP_PLACES_FALLBACK flags must be restored, not zeroed."""
+    from placeroot.geocode import _detailed as _det
+
+    _no_session_state(monkeypatch)
+    monkeypatch.setattr(geocode, "geocode", lambda *a, **k: [])
+    monkeypatch.setattr(overture, "find_places", lambda *a, **k: [])
+    monkeypatch.setattr(geocode, "_local_divisions_table", lambda: None)
+
+    _det._SKIP_AUTOWARM.active = True
+    _det._SKIP_PLACES_FALLBACK.active = True
+    try:
+        geocode.resolve_place("Blue Bottle", city="Austin", limit=3)
+        assert getattr(_det._SKIP_AUTOWARM, "active", False) is True
+        assert getattr(_det._SKIP_PLACES_FALLBACK, "active", False) is True
+    finally:
+        _det._SKIP_AUTOWARM.active = False
+        _det._SKIP_PLACES_FALLBACK.active = False

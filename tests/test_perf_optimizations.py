@@ -41,9 +41,8 @@ def test_parse_linestring_wkb_matches_wkt():
     assert parsed == pts
 
     # EWKB with SRID 4326
-    ewkb = (
-        struct.pack("<BIII", 1, 0x20000002, 4326, len(pts))
-        + b"".join(struct.pack("<dd", x, y) for x, y in pts)
+    ewkb = struct.pack("<BIII", 1, 0x20000002, 4326, len(pts)) + b"".join(
+        struct.pack("<dd", x, y) for x, y in pts
     )
     assert routing._parse_linestring_wkt(ewkb) == pts
 
@@ -136,3 +135,60 @@ def test_pmtiles_gating_and_helpers(monkeypatch, tmp_path):
         root = pmtiles._load_root("2026-11-18.0", theme)
         assert root is not None and root[:7] == b"PMTiles"
 
+    # Transient HTTP retry filter only matches transient transport / 5xx / 429 errors
+    assert pmtiles._is_transient_http_error(RuntimeError("http send error: connection reset"))
+    assert pmtiles._is_transient_http_error(RuntimeError("http body error: unexpected eof"))
+    assert pmtiles._is_transient_http_error(RuntimeError("http status 503 Service Unavailable"))
+    assert pmtiles._is_transient_http_error(RuntimeError("http status 429 Too Many Requests"))
+    assert not pmtiles._is_transient_http_error(RuntimeError("http status 404 Not Found"))
+    assert not pmtiles._is_transient_http_error(RuntimeError("invalid pmroot bytes"))
+    assert not pmtiles._is_transient_http_error(RuntimeError("failed for https://example.com"))
+
+
+def test_cache_eviction_bounds_pmtiles_rg_slices_and_footers(monkeypatch, tmp_path):
+    """pmtiles/, rg_slices/, footers/, and pmtiles-roots/ are evicted under cache max MB."""
+    import os
+    import time
+
+    from placeroot import cache
+
+    monkeypatch.setenv("PLACEROOT_CACHE", "on")
+    monkeypatch.setenv("PLACEROOT_CACHE_DIR", str(tmp_path))
+    # Cap at 50 KiB
+    monkeypatch.setenv("PLACEROOT_CACHE_MAX_MB", str(50 / 1024))
+
+    # Support table must remain exempt from LRU eviction (#230)
+    support_table = tmp_path / "geocode-divisions" / "table.parquet"
+    support_table.parent.mkdir(parents=True, exist_ok=True)
+    support_table.write_bytes(b"X" * 40_000)
+
+    # Create oldest -> newest files across all native cache subdirs
+    old_mvt = tmp_path / "pmtiles" / "abcd" / "t_14_1_1.mvt"
+    old_leaf = tmp_path / "pmtiles" / "abcd" / "leaf_0_100.bin"
+    old_slice = tmp_path / "rg_slices" / "file_slice.parquet"
+    old_footer = tmp_path / "footers" / "file.meta"
+    new_mvt = tmp_path / "pmtiles" / "abcd" / "t_14_2_2.mvt"
+
+    base_t = time.time() - 1000
+    for idx, p in enumerate((old_mvt, old_leaf, old_slice, old_footer, new_mvt)):
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"A" * 20_000)
+        os.utime(p, (base_t + idx * 10, base_t + idx * 10))
+
+    # In-progress temp file must never be touched
+    tmp_file = tmp_path / "pmtiles" / "abcd" / "t_14_3_3.mvt.123.tmp"
+    tmp_file.write_bytes(b"T" * 10_000)
+
+    cache.note_auxiliary_cache_activity(force=True)
+
+    # Support table and temp file untouched; oldest auxiliary files evicted to <= 50 KiB
+    assert support_table.exists()
+    assert tmp_file.exists()
+    assert new_mvt.exists()
+    assert not old_mvt.exists()
+    assert not old_leaf.exists()
+    assert not old_slice.exists()
+    remaining_bytes = sum(
+        p.stat().st_size for p in (old_mvt, old_leaf, old_slice, old_footer, new_mvt) if p.exists()
+    )
+    assert remaining_bytes <= 50 * 1024

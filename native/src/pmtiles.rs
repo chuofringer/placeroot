@@ -174,6 +174,9 @@ async fn fetch_cached_range(
     cache_path: &Path,
 ) -> Result<Vec<u8>, String> {
     if let Ok(raw) = fs::read(cache_path) {
+        if let Ok(f) = fs::OpenOptions::new().write(true).open(cache_path) {
+            let _ = f.set_modified(std::time::SystemTime::now());
+        }
         return Ok(raw);
     }
     let hdr = format!("bytes={start}-{}", start + len - 1);
@@ -187,7 +190,11 @@ async fn fetch_cached_range(
             std::process::id()
         ));
         if fs::write(&tmp, &bytes).is_ok() {
-            let _ = fs::rename(&tmp, cache_path);
+            if fs::rename(&tmp, cache_path).is_err() {
+                let _ = fs::remove_file(&tmp);
+            }
+        } else {
+            let _ = fs::remove_file(&tmp);
         }
     }
     Ok(bytes)
@@ -335,6 +342,76 @@ fn skip_pb_field(buf: &[u8], pos: &mut usize, wt: u64) -> Option<()> {
     Some(())
 }
 
+/// Lowercase + strip common Latin diacritics (mirrors Python `_fold_poi_name`
+/// and DuckDB `lower(strip_accents(...))` so "Cafe" matches "Café" and
+/// "Munchen" matches "München"). Fast-paths pure ASCII.
+pub(crate) fn fold_accents(s: &str) -> String {
+    if s.is_ascii() {
+        return s.to_ascii_lowercase();
+    }
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if ch.is_ascii() {
+            out.push(ch.to_ascii_lowercase());
+            continue;
+        }
+        // Skip Unicode combining diacritical marks (NFD form).
+        if matches!(
+            ch,
+            '\u{0300}'..='\u{036F}'
+                | '\u{1AB0}'..='\u{1AFF}'
+                | '\u{1DC0}'..='\u{1DFF}'
+                | '\u{20D0}'..='\u{20FF}'
+                | '\u{FE20}'..='\u{FE2F}'
+        ) {
+            continue;
+        }
+        let folded: Option<char> = match ch {
+            'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' | 'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'Ā' | 'ā'
+            | 'Ă' | 'ă' | 'Ą' | 'ą' | 'Ǎ' | 'ǎ' | 'Ǻ' | 'ǻ' | 'Ạ' | 'ạ' | 'Ả' | 'ả' | 'Ấ' | 'ấ'
+            | 'Ầ' | 'ầ' | 'Ẩ' | 'ẩ' | 'Ẫ' | 'ẫ' | 'Ậ' | 'ậ' | 'Ắ' | 'ắ' | 'Ằ' | 'ằ' | 'Ẳ' | 'ẳ'
+            | 'Ẵ' | 'ẵ' | 'Ặ' | 'ặ' => Some('a'),
+            'Ç' | 'ç' | 'Ć' | 'ć' | 'Ĉ' | 'ĉ' | 'Ċ' | 'ċ' | 'Č' | 'č' => Some('c'),
+            'Ď' | 'ď' | 'Đ' | 'đ' => Some('d'),
+            'È' | 'É' | 'Ê' | 'Ë' | 'è' | 'é' | 'ê' | 'ë' | 'Ē' | 'ē' | 'Ĕ' | 'ĕ' | 'Ė' | 'ė'
+            | 'Ę' | 'ę' | 'Ě' | 'ě' | 'Ẹ' | 'ẹ' | 'Ẻ' | 'ẻ' | 'Ẽ' | 'ẽ' | 'Ế' | 'ế' | 'Ề' | 'ề'
+            | 'Ể' | 'ể' | 'Ễ' | 'ễ' | 'Ệ' | 'ệ' => Some('e'),
+            'Ĝ' | 'ĝ' | 'Ğ' | 'ğ' | 'Ġ' | 'ġ' | 'Ģ' | 'ģ' => Some('g'),
+            'Ĥ' | 'ĥ' | 'Ħ' | 'ħ' => Some('h'),
+            'Ì' | 'Í' | 'Î' | 'Ï' | 'ì' | 'í' | 'î' | 'ï' | 'Ĩ' | 'ĩ' | 'Ī' | 'ī' | 'Ĭ' | 'ĭ'
+            | 'Į' | 'į' | 'İ' | 'ı' | 'Ǐ' | 'ǐ' | 'Ỉ' | 'ỉ' | 'Ị' | 'ị' => Some('i'),
+            'Ĵ' | 'ĵ' => Some('j'),
+            'Ķ' | 'ķ' => Some('k'),
+            'Ĺ' | 'ĺ' | 'Ļ' | 'ļ' | 'Ľ' | 'ľ' | 'Ŀ' | 'ŀ' | 'Ł' | 'ł' => Some('l'),
+            'Ñ' | 'ñ' | 'Ń' | 'ń' | 'Ņ' | 'ņ' | 'Ň' | 'ň' => Some('n'),
+            'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' | 'Ø' | 'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'Ō' | 'ō'
+            | 'Ŏ' | 'ŏ' | 'Ő' | 'ő' | 'Ơ' | 'ơ' | 'Ǒ' | 'ǒ' | 'Ǿ' | 'ǿ' | 'Ọ' | 'ọ' | 'Ỏ' | 'ỏ'
+            | 'Ố' | 'ố' | 'Ồ' | 'ồ' | 'Ổ' | 'ổ' | 'Ỗ' | 'ỗ' | 'Ộ' | 'ộ' | 'Ớ' | 'ớ' | 'Ờ' | 'ờ'
+            | 'Ở' | 'ở' | 'Ỡ' | 'ỡ' | 'Ợ' | 'ợ' => Some('o'),
+            'Ŕ' | 'ŕ' | 'Ŗ' | 'ŗ' | 'Ř' | 'ř' => Some('r'),
+            'Ś' | 'ś' | 'Ŝ' | 'ŝ' | 'Ş' | 'ş' | 'Š' | 'š' | 'Ș' | 'ș' => Some('s'),
+            'Ţ' | 'ţ' | 'Ť' | 'ť' | 'Ŧ' | 'ŧ' | 'Ț' | 'ț' => Some('t'),
+            'Ù' | 'Ú' | 'Û' | 'Ü' | 'ù' | 'ú' | 'û' | 'ü' | 'Ũ' | 'ũ' | 'Ū' | 'ū' | 'Ŭ' | 'ŭ'
+            | 'Ů' | 'ů' | 'Ű' | 'ű' | 'Ų' | 'ų' | 'Ư' | 'ư' | 'Ǔ' | 'ǔ' | 'Ụ' | 'ụ' | 'Ủ' | 'ủ'
+            | 'Ứ' | 'ứ' | 'Ừ' | 'ừ' | 'Ử' | 'ử' | 'Ữ' | 'ữ' | 'Ự' | 'ự' => Some('u'),
+            'Ŵ' | 'ŵ' => Some('w'),
+            'Ý' | 'ý' | 'ÿ' | 'Ŷ' | 'ŷ' | 'Ÿ' | 'Ỳ' | 'ỳ' | 'Ỵ' | 'ỵ' | 'Ỷ' | 'ỷ' | 'Ỹ' | 'ỹ' => {
+                Some('y')
+            }
+            'Ź' | 'ź' | 'Ż' | 'ż' | 'Ž' | 'ž' => Some('z'),
+            _ => None,
+        };
+        if let Some(c) = folded {
+            out.push(c);
+        } else {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+        }
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn decode_mvt_tile(
     mvt: &[u8],
@@ -350,6 +427,8 @@ fn decode_mvt_tile(
     cat_filters: Option<&[String]>,
     out: &mut Vec<DecodedFeature>,
 ) {
+    let folded_name_filters: Option<Vec<String>> =
+        name_filters.map(|nfs| nfs.iter().map(|nf| fold_accents(nf)).collect());
     let (qxf, qyf) = lonlat_to_tile_f(q_lon, q_lat, z);
     let mut pos = 0;
     while pos < mvt.len() {
@@ -529,12 +608,12 @@ fn decode_mvt_tile(
                             }
                         }
                     }
-                    if let Some(nfs) = name_filters {
+                    if let Some(nfs) = folded_name_filters.as_deref() {
                         let candidate = name_str.or(names_json).unwrap_or("");
                         if candidate.is_empty() {
                             continue;
                         }
-                        let cand_low = candidate.to_lowercase();
+                        let cand_low = fold_accents(candidate);
                         let matched = nfs.iter().any(|nf| {
                             if nf.contains('\t') {
                                 nf.split('\t').all(|tok| cand_low.contains(tok))
@@ -1177,6 +1256,7 @@ pub type PmGraphResult = (
     Vec<f64>,
     Vec<bool>,
     Vec<Option<String>>,
+    bool,
 );
 
 fn drive_class_speed_m_s(cls: Option<&str>) -> f64 {
@@ -1204,6 +1284,22 @@ fn parse_speed_limit_m_s(raw: &str) -> Option<f64> {
     let arr = val.as_array()?;
     let mut best: Option<f64> = None;
     for entry in arr {
+        if let Some(b) = entry.get("between") {
+            if !b.is_null() {
+                let Some(pair) = b.as_array() else {
+                    continue;
+                };
+                if pair.len() != 2 {
+                    continue;
+                }
+                let (Some(s), Some(e)) = (pair[0].as_f64(), pair[1].as_f64()) else {
+                    continue;
+                };
+                if !(s <= 0.0 && e >= 1.0) {
+                    continue;
+                }
+            }
+        }
         let Some(ms) = entry.get("max_speed") else {
             continue;
         };
@@ -1263,15 +1359,22 @@ fn parse_oneway_allowed(raw: &str, mode: &str) -> (bool, bool) {
         })
     };
     let covers_whole = |entry: &serde_json::Value| -> bool {
-        let Some(b) = entry.get("between").and_then(|x| x.as_array()) else {
+        let Some(b) = entry.get("between") else {
             return true;
         };
-        if b.len() != 2 {
+        if b.is_null() {
             return true;
         }
-        let s = b[0].as_f64().unwrap_or(0.0);
-        let e = b[1].as_f64().unwrap_or(1.0);
-        s <= 0.01 && e >= 0.99
+        let Some(pair) = b.as_array() else {
+            return false;
+        };
+        if pair.len() != 2 {
+            return false;
+        }
+        let (Some(s), Some(e)) = (pair[0].as_f64(), pair[1].as_f64()) else {
+            return false;
+        };
+        s <= 0.0 && e >= 1.0
     };
     let is_cond = |when: &serde_json::Value| -> bool {
         when.get("during").is_some()
@@ -1645,6 +1748,7 @@ async fn build_graph_pmtiles_async(
     bake_time: bool,
     cache_dir: PathBuf,
     max_tiles: usize,
+    max_segments: usize,
 ) -> Result<Option<PmGraphResult>, String> {
     if root_bytes.len() < 127 || &root_bytes[..7] != b"PMTiles" {
         return Err("invalid pmroot bytes".to_string());
@@ -1758,6 +1862,11 @@ async fn build_graph_pmtiles_async(
         }
     }
 
+    let truncated = segments.len() > max_segments;
+    if truncated {
+        segments.truncate(max_segments);
+    }
+
     let mut node_index: HashMap<String, u32> = HashMap::new();
     let mut node_ids: Vec<String> = Vec::new();
     let mut lats: Vec<f64> = Vec::new();
@@ -1839,7 +1948,16 @@ async fn build_graph_pmtiles_async(
     }
 
     Ok(Some((
-        node_ids, lats, lons, edge_a, edge_b, weights, lengths, directed, edge_names,
+        node_ids,
+        lats,
+        lons,
+        edge_a,
+        edge_b,
+        weights,
+        lengths,
+        directed,
+        edge_names,
+        truncated,
     )))
 }
 
@@ -1856,6 +1974,7 @@ pub fn build_graph_pmtiles(
     bake_time: bool,
     cache_dir: String,
     max_tiles: usize,
+    max_segments: usize,
 ) -> Result<Option<PmGraphResult>, String> {
     runtime().block_on(build_graph_pmtiles_async(
         url,
@@ -1869,6 +1988,7 @@ pub fn build_graph_pmtiles(
         bake_time,
         PathBuf::from(cache_dir),
         max_tiles,
+        max_segments,
     ))
 }
 
@@ -1884,7 +2004,11 @@ fn fnv1a_u64(s: &str) -> u64 {
 
 /// Fast, zero-serde_json parser for Overture `speed_limits` JSON string.
 /// Handles any key order inside `{"max_speed":{"unit":"mph","value":25}}`.
+/// Delegates to `parse_speed_limit_m_s` when `between` sub-segment ranges are present.
 fn parse_speed_limit_fast(raw: &str) -> Option<f64> {
+    if raw.contains("\"between\"") {
+        return parse_speed_limit_m_s(raw);
+    }
     let mut best: Option<f64> = None;
     let mut rest = raw;
     while let Some(idx) = rest.find("\"max_speed\":") {
@@ -1954,6 +2078,7 @@ struct CachedTransportTile {
     seg_cids: Vec<u64>,
     segments: Vec<FastSeg>,
     has_highway: bool,
+    max_speed_m_s: f64,
     raw_mvt: Vec<u8>,
     tile_comp: u8,
 }
@@ -1981,6 +2106,7 @@ fn decode_transport_tile_fast(
     let mut seg_cids: Vec<u64> = Vec::new();
     let mut segments: Vec<FastSeg> = Vec::new();
     let mut has_highway = false;
+    let mut max_speed_m_s: f64 = 0.0;
 
     let mut pos = 0;
     while pos < mvt.len() {
@@ -2233,6 +2359,9 @@ fn decode_transport_tile_fast(
                         seg_cids.truncate(cid_start);
                         continue;
                     }
+                    if speed_m_s > max_speed_m_s {
+                        max_speed_m_s = speed_m_s;
+                    }
                     segments.push(FastSeg {
                         seg_key: fnv1a_u64(sid),
                         cid_start: cid_start as u32,
@@ -2253,6 +2382,7 @@ fn decode_transport_tile_fast(
         seg_cids,
         segments,
         has_highway,
+        max_speed_m_s,
         raw_mvt: Vec::new(),
         tile_comp: 0,
     }
@@ -2383,7 +2513,10 @@ async fn isochrone_pmtiles_async(
     dijkstra_speed: f64,
     cache_dir: PathBuf,
     max_tiles: usize,
-) -> Result<Option<(usize, usize, f64, Vec<(f64, f64)>)>, String> {
+) -> Result<Option<(usize, usize, f64, Vec<(f64, f64)>, bool)>, String> {
+    if max_tiles == 0 {
+        return Ok(None);
+    }
     if root_bytes.len() < 127 || &root_bytes[..7] != b"PMTiles" {
         return Err("invalid pmroot bytes".to_string());
     }
@@ -2415,7 +2548,10 @@ async fn isochrone_pmtiles_async(
     let url_hash = sha256_hex16(&url);
     let mut excl_sorted = excluded_classes.clone();
     excl_sorted.sort();
-    let cache_key = format!("{url_hash}_{mode}_{bake_time}_{}", excl_sorted.join(","));
+    let cache_key = format!(
+        "{url_hash}_{mode}_{respects_oneway}_{bake_time}_{}",
+        excl_sorted.join(",")
+    );
     let pm_cache = cache_dir.join("pmtiles").join(&url_hash);
     let excluded: HashSet<String> = excluded_classes.into_iter().collect();
 
@@ -2429,7 +2565,8 @@ async fn isochrone_pmtiles_async(
     let init_r = radius_m.min(7_500.0);
     let mut loaded_tiles: HashSet<(u64, u64)> = HashSet::new();
     let mut highway_tiles: HashSet<(u64, u64)> = HashSet::new();
-    let mut wave_tiles: Vec<(u8, u64, u64)> = Vec::new();
+    let mut tile_max_speed: HashMap<(u64, u64), f64> = HashMap::new();
+    let mut wave_candidates: Vec<(f64, u64, u64)> = Vec::new();
     for x in ax0..=ax1 {
         for y in ay0..=ay1 {
             let (lon_w, lat_n) = tile_pixel_to_lonlat(max_z, x, y, 0.0, 0.0, 1.0);
@@ -2440,11 +2577,21 @@ async fn isochrone_pmtiles_async(
             if d <= radius_m {
                 all_circle_tiles.push((max_z, x, y));
                 if d <= init_r {
-                    loaded_tiles.insert((x, y));
-                    wave_tiles.push((max_z, x, y));
+                    wave_candidates.push((d, x, y));
                 }
             }
         }
+    }
+    let mut truncated = false;
+    if wave_candidates.len() > max_tiles {
+        wave_candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+        wave_candidates.truncate(max_tiles);
+        truncated = true;
+    }
+    let mut wave_tiles: Vec<(u8, u64, u64)> = Vec::with_capacity(wave_candidates.len().max(1));
+    for (_, x, y) in wave_candidates {
+        loaded_tiles.insert((x, y));
+        wave_tiles.push((max_z, x, y));
     }
     if wave_tiles.is_empty() {
         let (xf, yf) = lonlat_to_tile_f(lon, lat, max_z);
@@ -2513,7 +2660,8 @@ async fn isochrone_pmtiles_async(
     let tile_size_m =
         (40_075_016.686 * lat.to_radians().cos().abs().max(0.1)) / (1u64 << max_z) as f64;
 
-    for _wave in 0..4 {
+    const MAX_ISO_WAVES: usize = 6;
+    for wave in 0..MAX_ISO_WAVES {
         let tiles_data = fetch_cached_transport_tiles_async(
             &url,
             &cache_key,
@@ -2535,6 +2683,10 @@ async fn isochrone_pmtiles_async(
             if td.has_highway {
                 highway_tiles.insert((*tx, *ty));
             }
+            tile_max_speed
+                .entry((*tx, *ty))
+                .and_modify(|s| *s = s.max(td.max_speed_m_s))
+                .or_insert(td.max_speed_m_s);
             for &(cid, la, lo) in &td.connectors {
                 connectors.entry(cid).or_insert((la, lo));
             }
@@ -2673,7 +2825,7 @@ async fn isochrone_pmtiles_async(
         if !snapped {
             let n = lats.len();
             if n == 0 {
-                return Ok(Some((0, 0, 0.0, Vec::new())));
+                return Ok(Some((0, 0, 0.0, Vec::new(), truncated)));
             }
             let mut by_dist: Vec<(f64, usize)> = (0..n)
                 .map(|i| (haversine_m(lat, lon, lats[i], lons[i]), i))
@@ -2775,13 +2927,16 @@ async fn isochrone_pmtiles_async(
         for ((btx, bty), (min_du, bla, blo)) in best_in_boundary_tile {
             let tile_speed = if !bake_time {
                 dijkstra_speed
-            } else if highway_tiles.contains(&(btx, bty)) {
-                31.5
             } else {
-                15.5
+                let obs = tile_max_speed.get(&(btx, bty)).copied().unwrap_or(0.0);
+                if highway_tiles.contains(&(btx, bty)) || obs >= 25.0 {
+                    obs.max(40.0)
+                } else {
+                    obs.max(15.5)
+                }
             };
             let rem_m = (max_seconds - min_du) * tile_speed + 250.0;
-            let step = ((rem_m / tile_size_m).ceil() as i64).clamp(1, 6);
+            let step = ((rem_m / tile_size_m).ceil() as i64).clamp(1, 8);
             for dx in -step..=step {
                 for dy in -step..=step {
                     if dx == 0 && dy == 0 {
@@ -2807,7 +2962,11 @@ async fn isochrone_pmtiles_async(
             }
         }
 
-        if next_tiles_set.is_empty() || loaded_tiles.len() + next_tiles_set.len() > max_tiles {
+        if next_tiles_set.is_empty() {
+            break;
+        }
+        if loaded_tiles.len() + next_tiles_set.len() > max_tiles || wave + 1 == MAX_ISO_WAVES {
+            truncated = true;
             break;
         }
         wave_tiles.clear();
@@ -2884,7 +3043,13 @@ async fn isochrone_pmtiles_async(
         pts
     };
 
-    Ok(Some((lats.len(), reached_count, max_radius_m, sampled_coords)))
+    Ok(Some((
+        lats.len(),
+        reached_count,
+        max_radius_m,
+        sampled_coords,
+        truncated,
+    )))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2902,7 +3067,7 @@ pub fn isochrone_pmtiles(
     dijkstra_speed: f64,
     cache_dir: String,
     max_tiles: usize,
-) -> Result<Option<(usize, usize, f64, Vec<(f64, f64)>)>, String> {
+) -> Result<Option<(usize, usize, f64, Vec<(f64, f64)>, bool)>, String> {
     runtime().block_on(isochrone_pmtiles_async(
         url,
         root_bytes,
@@ -3183,7 +3348,10 @@ async fn route_pmtiles_async(
     let url_hash = sha256_hex16(&url);
     let mut excl_sorted = excluded_classes.clone();
     excl_sorted.sort();
-    let cache_key = format!("{url_hash}_{mode}_{bake_time}_{}", excl_sorted.join(","));
+    let cache_key = format!(
+        "{url_hash}_{mode}_{respects_oneway}_{bake_time}_{}",
+        excl_sorted.join(",")
+    );
     let pm_cache = cache_dir.join("pmtiles").join(&url_hash);
     let excluded: HashSet<String> = excluded_classes.into_iter().collect();
 
@@ -3264,7 +3432,7 @@ async fn route_pmtiles_async(
     let mut adj: Vec<Vec<(u32, f64, f64, u64)>> = Vec::with_capacity(65_536);
     let mut undir: Vec<Vec<u32>> = Vec::with_capacity(65_536);
 
-    let max_heur_speed = if bake_time { 40.0 } else { dijkstra_speed };
+    let mut max_heur_speed = if bake_time { 40.0 } else { dijkstra_speed };
     let max_tile_idx = (1u64 << max_z) - 1;
     let mut loaded_tiles: HashSet<(u64, u64)> = HashSet::new();
     let mut tiles_by_xy: HashMap<(u64, u64), Arc<CachedTransportTile>> = HashMap::new();
@@ -3304,6 +3472,9 @@ async fn route_pmtiles_async(
         .await?;
 
         for ((tx, ty), td) in &tiles_data {
+            if bake_time && td.max_speed_m_s > max_heur_speed {
+                max_heur_speed = td.max_speed_m_s;
+            }
             if want_shapes {
                 tiles_by_xy.insert((*tx, *ty), td.clone());
             }
@@ -3674,4 +3845,78 @@ pub fn route_pmtiles(
         PathBuf::from(cache_dir),
         max_tiles,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        fold_accents, parse_oneway_allowed, parse_speed_limit_fast, parse_speed_limit_m_s,
+        zxy_to_tile_id,
+    };
+
+    #[test]
+    fn fold_accents_matches_diacritic_variants() {
+        assert_eq!(fold_accents("Café"), "cafe");
+        assert_eq!(fold_accents("CAFE"), "cafe");
+        assert_eq!(fold_accents("München"), "munchen");
+        assert_eq!(fold_accents("São Paulo"), "sao paulo");
+        assert_eq!(fold_accents("Crème Brûlée"), "creme brulee");
+        assert_eq!(fold_accents("Phở Hà Nội"), "pho ha noi");
+        assert_eq!(fold_accents("Łódź"), "lodz");
+        // NFD decomposed "Cafe\u{0301}"
+        assert_eq!(fold_accents("Cafe\u{0301}"), "cafe");
+        // Non-Latin scripts pass through untouched
+        assert_eq!(fold_accents("渋谷駅"), "渋谷駅");
+    }
+
+    #[test]
+    fn speed_limit_parsers_agree_regardless_of_key_order() {
+        let kmh_a = r#"[{"max_speed":{"value":130,"unit":"km/h"}}]"#;
+        let kmh_b = r#"[{"max_speed":{"unit":"km/h","value":130}}]"#;
+        let mph_a = r#"[{"max_speed":{"value":85,"unit":"mph"}}]"#;
+        let mph_b = r#"[{"max_speed":{"unit":"mph","value":85}}]"#;
+
+        let s_ka = parse_speed_limit_fast(kmh_a).unwrap();
+        let s_kb = parse_speed_limit_fast(kmh_b).unwrap();
+        let s_kc = parse_speed_limit_m_s(kmh_a).unwrap();
+        assert!((s_ka - 130.0 / 3.6).abs() < 1e-6);
+        assert!((s_ka - s_kb).abs() < 1e-9);
+        assert!((s_ka - s_kc).abs() < 1e-9);
+
+        let s_ma = parse_speed_limit_fast(mph_a).unwrap();
+        let s_mb = parse_speed_limit_fast(mph_b).unwrap();
+        let s_mc = parse_speed_limit_m_s(mph_b).unwrap();
+        assert!((s_ma - 85.0 * 0.44704).abs() < 1e-6);
+        assert!((s_ma - s_mb).abs() < 1e-9);
+        assert!((s_ma - s_mc).abs() < 1e-9);
+
+        // Partial `between` ranges must be skipped (mirrors routing._covers_whole_segment)
+        let partial = r#"[{"max_speed":{"unit":"km/h","value":30},"between":[0.0,0.6]},{"max_speed":{"unit":"km/h","value":5},"between":[0.6,1.0]}]"#;
+        assert_eq!(parse_speed_limit_fast(partial), None);
+        assert_eq!(parse_speed_limit_m_s(partial), None);
+
+        let whole = r#"[{"max_speed":{"unit":"km/h","value":50},"between":[0.0,1.0]}]"#;
+        assert!((parse_speed_limit_fast(whole).unwrap() - 50.0 / 3.6).abs() < 1e-6);
+    }
+
+    #[test]
+    fn oneway_parser_handles_heading_and_modes() {
+        let bwd_denied = r#"[{"access_type":"denied","when":{"heading":"backward"}}]"#;
+        assert_eq!(parse_oneway_allowed(bwd_denied, "drive"), (true, false));
+
+        let fwd_denied = r#"[{"access_type":"denied","when":{"heading":"forward"}}]"#;
+        assert_eq!(parse_oneway_allowed(fwd_denied, "drive"), (false, true));
+
+        let motor_only =
+            r#"[{"access_type":"denied","when":{"heading":"backward","mode":["motor_vehicle"]}}]"#;
+        assert_eq!(parse_oneway_allowed(motor_only, "drive"), (true, false));
+        assert_eq!(parse_oneway_allowed(motor_only, "bike"), (true, true));
+    }
+
+    #[test]
+    fn hilbert_tile_ids_are_distinct_and_ordered() {
+        assert_eq!(zxy_to_tile_id(0, 0, 0), 0);
+        assert_eq!(zxy_to_tile_id(1, 0, 0), 1);
+        assert_ne!(zxy_to_tile_id(14, 100, 200), zxy_to_tile_id(14, 101, 200));
+    }
 }

@@ -92,9 +92,7 @@ def _mem_table_sql(parquet_path: str, kind: str) -> str:
             return fallback
         try:
             with db.conn_lock._global:
-                shared.execute(
-                    f"CREATE OR REPLACE TABLE {table_name} AS SELECT * FROM {fallback}"
-                )
+                shared.execute(f"CREATE OR REPLACE TABLE {table_name} AS SELECT * FROM {fallback}")
             _mem_tables[kind] = sig
             return table_name
         except duckdb.Error:

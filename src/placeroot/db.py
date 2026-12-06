@@ -250,11 +250,9 @@ def _configure(con: duckdb.DuckDBPyConnection) -> duckdb.DuckDBPyConnection:
     # Opt-in persistent HTTP range cache across process restarts when the
     # DuckDB community `cache_httpfs` extension is installed locally
     # (LOAD only, never downloads on air-gapped hosts).
-    if (
-        os.environ.get("PLACEROOT_CACHE", "").strip().lower() != "off"
-        and os.environ.get("PLACEROOT_HTTP_CACHE", "0").strip().lower()
-        in ("1", "true", "on", "yes")
-    ):
+    if os.environ.get("PLACEROOT_CACHE", "").strip().lower() != "off" and os.environ.get(
+        "PLACEROOT_HTTP_CACHE", "0"
+    ).strip().lower() in ("1", "true", "on", "yes"):
         try:
             con.execute("LOAD cache_httpfs;")
             http_cache_dir = os.path.join(_cache_dir(), "http_range_cache")

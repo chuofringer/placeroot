@@ -5,6 +5,7 @@ Each bundled `.pmroot` file stores bytes `0 .. root_off + root_len` (3-16 KB
 per theme, ~55 KB total for all 6 themes), saving 1 cold S3 RTT per theme on
 every fresh process.
 """
+
 from __future__ import annotations
 
 import struct

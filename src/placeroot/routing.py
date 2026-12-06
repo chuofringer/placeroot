@@ -1407,6 +1407,7 @@ def build_graph(
             config["respects_oneway"],
             bake_time,
             max_tiles=400,
+            max_segments=MAX_GRAPH_SEGMENTS,
         )
         if pm_graph is not None:
             (
@@ -1419,11 +1420,12 @@ def build_graph(
                 lengths,
                 directed,
                 edge_names,
+                pm_truncated,
             ) = pm_graph
             graph = Graph()
             graph.has_shapes = False
             graph.weight_is_time = bake_time
-            graph.truncated = False
+            graph.truncated = bool(pm_truncated)
             adj = {nid: [] for nid in node_ids}
             undir = {nid: set() for nid in node_ids}
             coords = dict(zip(node_ids, zip(lats, lons)))
@@ -2335,6 +2337,7 @@ def _persist_graph_to_disk(
         "graph": graph,
     }
     tmp = path.with_name(path.name + ".tmp")
+
     def _write_disk() -> None:
         try:
             # Private to this user: the files inside are unpickled on load
@@ -3014,7 +3017,13 @@ def isochrone(
         max_tiles=400,
     )
     if pm_iso is not None:
-        total_nodes, reached_count, max_radius_reached_m, reached_coords = pm_iso
+        (
+            total_nodes,
+            reached_count,
+            max_radius_reached_m,
+            reached_coords,
+            graph_truncated,
+        ) = pm_iso
         if total_nodes == 0:
             raise NoGraphNearby(lat, lon, extraction_radius, mode=mode)
     else:
@@ -3054,7 +3063,9 @@ def isochrone(
     if graph_truncated:
         stats["graph_truncated"] = True
         stats["note"] = (
-            f"graph extraction capped at {MAX_GRAPH_SEGMENTS} segments; "
+            "graph expansion hit the tile/wave cap; reachable area may be undercounted"
+            if pm_iso is not None
+            else f"graph extraction capped at {MAX_GRAPH_SEGMENTS} segments; "
             "reachable area may be undercounted"
         )
 
@@ -4310,9 +4321,7 @@ def _corridor_candidates(
         # meaningful for a box that hasn't been unwrapped past the seam.
         mid_lat, mid_lon = coords[len(coords) // 2]
         near = (mid_lat, mid_lon) if -180.0 <= bbox[0] and bbox[2] <= 180.0 else None
-        return overture.find_places_in_bbox(
-            bbox, category, name, limit=per_chunk_limit, near=near
-        )
+        return overture.find_places_in_bbox(bbox, category, name, limit=per_chunk_limit, near=near)
 
     if len(chunks) > 1 and _pmtiles.enabled():
         from concurrent.futures import ThreadPoolExecutor
@@ -4402,9 +4411,7 @@ def places_along_route(
     straight_line_m = _haversine_m(from_lat, from_lon, to_lat, to_lon)
     if straight_line_m > cap_m:
         raise RouteTooLong(straight_line_m, cap_m)
-    base_radius_m = max(
-        straight_line_m / 2.0 * RADIUS_BUFFER + SNAP_RADIUS_M, ROUTE_MIN_RADIUS_M
-    )
+    base_radius_m = max(straight_line_m / 2.0 * RADIUS_BUFFER + SNAP_RADIUS_M, ROUTE_MIN_RADIUS_M)
     if base_radius_m > config["max_radius_m"]:
         raise RouteTooLong(straight_line_m, cap_m)
 

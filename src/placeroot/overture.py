@@ -460,9 +460,7 @@ def _places_source(
 
         with ThreadPoolExecutor(max_workers=2) as pool:
             f_places = pool.submit(cache.source_sql, theme, upstream, bbox)
-            f_rec = pool.submit(
-                recreation.union_branches, bbox, True, recreation_types
-            )
+            f_rec = pool.submit(recreation.union_branches, bbox, True, recreation_types)
             try:
                 source = f_places.result()
             except duckdb.Error as e:
@@ -1193,9 +1191,7 @@ def _pmtiles_fetch_places_and_rec(
     if not pmtiles.enabled():
         return None
     want_rec = recreation.enabled() and (rec_types is None or len(rec_types) > 0)
-    rec_layers = (
-        list(recreation.SOURCES.keys()) if rec_types is None else list(rec_types)
-    )
+    rec_layers = list(recreation.SOURCES.keys()) if rec_types is None else list(rec_types)
     if want_rec and any(dataset_is_pinned("base", t) for t in rec_layers):
         return None
     if want_rec and rec_layers:
@@ -1281,54 +1277,22 @@ def _pmtiles_find_places(
     if min_confidence is not None and not 0.0 <= min_confidence <= 1.0:
         raise ValueError("min_confidence must be between 0.0 and 1.0")
     os_raw_values = (
-        set(_resolve_operating_status(operating_status))
-        if operating_status is not None
-        else None
+        set(_resolve_operating_status(operating_status)) if operating_status is not None else None
     )
 
     cat_slugs = [s for s in (categories or []) if s]
     if not cat_slugs and category:
         cat_slugs = [category]
     cat_needles = [(s.lower(), s) for s in cat_slugs]
-    name_needle = name.lower() if name else None
+    name_needle = _fold_poi_name(name) if name else None
     brand_needle = brand.lower() if brand else None
 
     eff_radius = geo.clamp_radius_m(radius_m)
-    eff_rec_types = rec_types
-    if name_needle and not cat_needles and rec_types:
-        _rec_words = (
-            "park",
-            "playground",
-            "beach",
-            "garden",
-            "reserve",
-            "green",
-            "trail",
-            "field",
-            "court",
-            "pitch",
-            "golf",
-            "pool",
-            "stadium",
-            "arena",
-            "zoo",
-            "camp",
-            "forest",
-            "wood",
-            "lake",
-            "river",
-            "square",
-            "plaza",
-            "pier",
-            "island",
-        )
-        if not any(w in name_needle for w in _rec_words):
-            eff_rec_types = ()
     fetched = _pmtiles_fetch_places_and_rec(
         lat,
         lon,
         eff_radius,
-        eff_rec_types,
+        rec_types,
         name_filters=[name_needle] if name_needle else None,
         cat_filters=[n for n, _ in cat_needles] if cat_needles else None,
     )
@@ -1360,7 +1324,7 @@ def _pmtiles_find_places(
         pname = pmtiles.primary_name(props)
         if not pname:
             continue
-        if name_needle and name_needle not in pname.lower():
+        if name_needle and name_needle not in _fold_poi_name(pname):
             continue
 
         conf = props.get("confidence")
@@ -1438,7 +1402,7 @@ def _pmtiles_find_places(
             if not _matches_cat(slug, slug, None):
                 continue
             rname = pmtiles.primary_name(props)
-            if name_needle and (not rname or name_needle not in rname.lower()):
+            if name_needle and (not rname or name_needle not in _fold_poi_name(rname)):
                 continue
             if _pmtiles_rec_matches_places_nearby(feat_lat, feat_lon, slug, places_by_cat):
                 continue

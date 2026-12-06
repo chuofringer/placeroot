@@ -794,12 +794,47 @@ def division_polygons_max_bytes() -> float:
     return mb * 1024 * 1024
 
 
+_AUX_EVICT_SUBDIRS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("pmtiles", ("*.mvt", "*.bin")),
+    ("rg_slices", ("*.parquet",)),
+    ("footers", ("*.meta",)),
+    ("pmtiles-roots", ("*.pmroot",)),
+)
+_AUX_EVICT_INTERVAL_S = 30.0
+_aux_evict_lock = threading.Lock()
+_last_aux_evict_ts: dict[str, float] = {}
+
+
 def _list_class(root: Path, kind: str) -> list[Path]:
     """Every evictable file of `kind` under root (the full walk)."""
     if kind == _TILES:
-        return [f for f in root.rglob("*.parquet") if f.name.startswith("tile_")]
+        files = [f for f in root.rglob("*.parquet") if f.name.startswith("tile_")]
+        for sub, patterns in _AUX_EVICT_SUBDIRS:
+            d = root / sub
+            if d.exists():
+                for pat in patterns:
+                    files.extend(d.rglob(pat))
+        return files
     d = root / DIVISION_POLYGONS_SUBDIR
     return list(d.rglob("*.bin")) if d.exists() else []
+
+
+def note_auxiliary_cache_activity(*, force: bool = False) -> None:
+    """Enforce PLACEROOT_CACHE_MAX_MB after native writes to pmtiles/rg_slices/footers.
+
+    Throttled per cache root to at most once every _AUX_EVICT_INTERVAL_S seconds
+    unless force=True, keeping hot queries free of directory-walk overhead.
+    """
+    if not enabled():
+        return
+    root_key = str(cache_dir())
+    now = time.monotonic()
+    with _aux_evict_lock:
+        last = _last_aux_evict_ts.get(root_key, 0.0)
+        if not force and (now - last) < _AUX_EVICT_INTERVAL_S:
+            return
+        _last_aux_evict_ts[root_key] = now
+    _evict_class(_TILES, max_bytes(), rescan=True)
 
 
 def _note_written(kind: str, path: Path) -> None:

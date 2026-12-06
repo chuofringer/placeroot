@@ -91,6 +91,20 @@ def primary_name(props: dict) -> str | None:
     return None
 
 
+_TRANSIENT_HTTP_MARKERS = (
+    "http send error:",
+    "http body error:",
+    "http status 5",
+    "http status 429",
+)
+
+
+def _is_transient_http_error(exc: Exception) -> bool:
+    """True only for transient HTTP transport / 5xx / 429 errors worth one retry."""
+    msg = str(exc).lower()
+    return any(marker in msg for marker in _TRANSIENT_HTTP_MARKERS)
+
+
 def query(
     theme: str,
     layers: list[str],
@@ -109,7 +123,7 @@ def query(
         return None
     url, root_bytes = target
     try:
-        return native.pmtiles_query(
+        res = native.pmtiles_query(
             url,
             root_bytes,
             layers,
@@ -121,6 +135,9 @@ def query(
             name_filters,
             cat_filters,
         )
+        if res is not None:
+            cache.note_auxiliary_cache_activity()
+        return res
     except Exception as e:  # noqa: BLE001 - strictly best-effort fast path
         logger.debug("pmtiles fallback for %s/%s: %s", theme, layers, e)
         return None
@@ -135,6 +152,7 @@ def build_graph(
     respects_oneway: bool,
     bake_time: bool,
     max_tiles: int = 100,
+    max_segments: int = 200_000,
 ) -> tuple | None:
     """Build routing graph arrays directly from Overture transportation.pmtiles, or None."""
     target = _can_use_public_pmtiles("transportation", type_="segment")
@@ -142,7 +160,7 @@ def build_graph(
         return None
     url, root_bytes = target
     try:
-        return native.pmtiles_build_graph(
+        res = native.pmtiles_build_graph(
             url,
             root_bytes,
             float(lat),
@@ -154,7 +172,11 @@ def build_graph(
             bool(bake_time),
             str(cache.cache_dir()),
             int(max_tiles),
+            int(max_segments),
         )
+        if res is not None:
+            cache.note_auxiliary_cache_activity()
+        return res
     except Exception as e:  # noqa: BLE001 - strictly best-effort fast path
         logger.debug("pmtiles build_graph fallback: %s", e)
         return None
@@ -171,7 +193,7 @@ def isochrone(
     max_seconds: float,
     dijkstra_speed: float,
     max_tiles: int = 400,
-) -> tuple[int, int, float, list[tuple[float, float]]] | None:
+) -> tuple[int, int, float, list[tuple[float, float]], bool] | None:
     """Compute isochrone reached (lat, lon) directly in Rust from transportation.pmtiles."""
     target = _can_use_public_pmtiles("transportation", type_="segment")
     if target is None:
@@ -179,7 +201,7 @@ def isochrone(
     url, root_bytes = target
     for attempt in range(2):
         try:
-            return native.pmtiles_isochrone(
+            res = native.pmtiles_isochrone(
                 url,
                 root_bytes,
                 float(lat),
@@ -194,8 +216,11 @@ def isochrone(
                 str(cache.cache_dir()),
                 int(max_tiles),
             )
+            if res is not None:
+                cache.note_auxiliary_cache_activity()
+            return res
         except Exception as e:  # noqa: BLE001 - strictly best-effort fast path
-            if attempt == 0 and "http" in str(e).lower():
+            if attempt == 0 and _is_transient_http_error(e):
                 import time
 
                 time.sleep(0.15)
@@ -227,7 +252,7 @@ def route(
     url, root_bytes = target
     for attempt in range(2):
         try:
-            return native.pmtiles_route(
+            res = native.pmtiles_route(
                 url,
                 root_bytes,
                 float(from_lat),
@@ -245,8 +270,11 @@ def route(
                 want_path=bool(want_path),
                 want_shapes=bool(want_shapes),
             )
+            if res is not None:
+                cache.note_auxiliary_cache_activity()
+            return res
         except Exception as e:  # noqa: BLE001 - strictly best-effort fast path
-            if attempt == 0 and "http" in str(e).lower():
+            if attempt == 0 and _is_transient_http_error(e):
                 import time
 
                 time.sleep(0.15)

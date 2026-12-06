@@ -648,29 +648,26 @@ def _query_places_fallback(
 
         if _pmtiles.enabled():
             lat, lon = anchor
-            q_low = query.lower()
-            also_low = also.lower() if (also and also != query) else None
-            toks_low = [t.lower() for t in _pkg._significant_tokens(query) if len(t) >= 3][:8]
+            fold = _pkg.overture._fold_poi_name
+            q_low = fold(query)
+            also_low = fold(also) if (also and also != query) else None
+            toks_low = [fold(t) for t in _pkg._significant_tokens(query) if len(t) >= 3][:8]
             rust_filters = [q_low]
             if also_low and also_low not in rust_filters:
                 rust_filters.append(also_low)
             if len(toks_low) >= 2:
                 rust_filters.append("\t".join(toks_low))
 
-            rec_words = ("park", "playground", "beach", "reserve", "garden", "green")
-            want_rec = any(w in q_low for w in rec_words)
-            rec_types = None if want_rec else ()
-
             for probe_r in (2000.0, 6000.0):
                 fetched = _pkg.overture._pmtiles_fetch_places_and_rec(
-                    lat, lon, probe_r, rec_types, name_filters=rust_filters
+                    lat, lon, probe_r, None, name_filters=rust_filters
                 )
                 if fetched is None:
                     break
                 places_feats, base_feats = fetched
 
                 def _pm_name_matches(nm: str) -> bool:
-                    nl = nm.lower()
+                    nl = fold(nm)
                     if q_low in nl:
                         return True
                     if also_low and also_low in nl:

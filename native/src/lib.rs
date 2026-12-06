@@ -759,6 +759,7 @@ fn pmtiles_query(
 }
 
 #[pyfunction]
+#[pyo3(signature = (url, root_bytes, lat, lon, radius_m, excluded_classes, mode, respects_oneway, bake_time, cache_dir, max_tiles, max_segments=200_000))]
 #[allow(clippy::too_many_arguments)]
 fn pmtiles_build_graph(
     py: Python<'_>,
@@ -773,6 +774,7 @@ fn pmtiles_build_graph(
     bake_time: bool,
     cache_dir: String,
     max_tiles: usize,
+    max_segments: usize,
 ) -> PyResult<Option<pmtiles::PmGraphResult>> {
     py.detach(|| {
         pmtiles::build_graph_pmtiles(
@@ -787,6 +789,7 @@ fn pmtiles_build_graph(
             bake_time,
             cache_dir,
             max_tiles,
+            max_segments,
         )
     })
     .map_err(PyRuntimeError::new_err)
@@ -809,7 +812,7 @@ fn pmtiles_isochrone(
     dijkstra_speed: f64,
     cache_dir: String,
     max_tiles: usize,
-) -> PyResult<Option<(usize, usize, f64, Vec<(f64, f64)>)>> {
+) -> PyResult<Option<(usize, usize, f64, Vec<(f64, f64)>, bool)>> {
     py.detach(|| {
         pmtiles::isochrone_pmtiles(
             url,
