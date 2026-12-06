@@ -1363,3 +1363,40 @@ def test_resolve_place_fast_path_does_not_short_circuit_on_prefix_over_exact(mon
     assert results and results[0]["name"] == "Taj Mahal"
     assert results[0]["match"] == "exact"
     assert 6000 in seen_radii
+
+
+def test_resolve_place_fast_path_does_not_shortcut_on_incomplete_geocode_hits(monkeypatch):
+    """A 5 km exact hit in geocode_hits must not skip the 2 km PMTiles probe,
+    otherwise a closer 1 km exact match is missed."""
+    from placeroot import pmtiles
+
+    _no_session_state(monkeypatch)
+    monkeypatch.setattr(pmtiles, "enabled", lambda: True)
+    monkeypatch.setattr(geocode, "_local_divisions_table", lambda: None)
+
+    ref_lat, ref_lon = 47.6062, -122.3321
+    far_from_geocode = {
+        "id": "sbux-5km",
+        "name": "Starbucks",
+        "type": "place",
+        "category": "coffee_shop",
+        "lat": 47.6512,  # ~5.0 km north
+        "lon": ref_lon,
+        "admin_context": [],
+        "rank_score": 0.99,
+    }
+    near_from_pmtiles = {
+        **_place("Starbucks", 47.6152, ref_lon, category="coffee_shop"),  # ~1.0 km north
+        "id": "sbux-1km",
+        "confidence": 0.90,
+    }
+
+    monkeypatch.setattr(geocode, "geocode", lambda *a, **k: [far_from_geocode])
+    monkeypatch.setattr(
+        overture,
+        "find_places",
+        lambda lat, lon, radius_m=1000, **k: [near_from_pmtiles] if radius_m <= 2000 else [],
+    )
+
+    results = geocode.resolve_place("Starbucks", near_lat=ref_lat, near_lon=ref_lon, limit=3)
+    assert results and results[0]["id"] == "sbux-1km"
