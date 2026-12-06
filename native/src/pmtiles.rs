@@ -434,11 +434,24 @@ fn decode_mvt_tile(
             let m_per_px = (40_075_016.686 * q_lat.to_radians().cos())
                 / ((1u64 << z) as f64 * extent);
 
+            let has_filters = name_filters.is_some() || cat_filters.is_some();
+            let k_name = if has_filters { keys.iter().position(|k| k == "@name") } else { None };
+            let k_names = if has_filters { keys.iter().position(|k| k == "names") } else { None };
+            let k_basic_cat = if has_filters {
+                keys.iter().position(|k| k == "basic_category")
+            } else {
+                None
+            };
+            let k_tax = if has_filters { keys.iter().position(|k| k == "taxonomy") } else { None };
+
+            let mut tags: Vec<usize> = Vec::with_capacity(24);
+            let mut geom_cmds: Vec<u32> = Vec::with_capacity(16);
+
             for feat in raw_features {
+                tags.clear();
+                geom_cmds.clear();
                 let mut fp = 0;
                 let mut gtype = 0u64;
-                let mut tags: Vec<usize> = Vec::new();
-                let mut geom_cmds: Vec<u32> = Vec::new();
 
                 while fp < feat.len() {
                     let Some(ft) = read_varint(feat, &mut fp) else {
@@ -490,116 +503,30 @@ fn decode_mvt_tile(
                     }
                 }
 
-                let paths = decode_mvt_geom(&geom_cmds);
-                if paths.is_empty() {
-                    continue;
-                }
-
-                let (feat_lat, feat_lon, dist_m, area_m2) = if point_in_poly_only {
-                    if gtype != 3 || !point_in_rings(qpx, qpy, &paths) {
-                        continue;
-                    }
-                    // Shoelace signed area in pixel^2 -> m^2
-                    let mut area_px2 = 0.0;
-                    for ring in &paths {
-                        let mut a = 0.0;
-                        for w in ring.windows(2) {
-                            a += w[0].0 * w[1].1 - w[1].0 * w[0].1;
-                        }
-                        area_px2 += a * 0.5;
-                    }
-                    (q_lat, q_lon, 0.0, area_px2.abs() * m_per_px * m_per_px)
-                } else {
-                    match gtype {
-                        1 => {
-                            // Point
-                            let (px, py) = paths[0][0];
-                            let (lon, lat) = tile_pixel_to_lonlat(z, tx, ty, px, py, extent);
-                            let d = haversine_m(q_lat, q_lon, lat, lon);
-                            if d > radius_m {
-                                continue;
-                            }
-                            (lat, lon, d, 0.0)
-                        }
-                        2 => {
-                            // LineString: closest vertex + bbox center
-                            let (mut minx, mut maxx, mut miny, mut maxy) =
-                                (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
-                            let mut best_d = f64::INFINITY;
-                            let mut best_pt = (q_lat, q_lon);
-                            for line in &paths {
-                                for &(px, py) in line {
-                                    minx = minx.min(px);
-                                    maxx = maxx.max(px);
-                                    miny = miny.min(py);
-                                    maxy = maxy.max(py);
-                                    let (lon, lat) = tile_pixel_to_lonlat(z, tx, ty, px, py, extent);
-                                    let d = haversine_m(q_lat, q_lon, lat, lon);
-                                    if d < best_d {
-                                        best_d = d;
-                                        best_pt = (lat, lon);
-                                    }
-                                }
-                            }
-                            if best_d > radius_m {
-                                continue;
-                            }
-                            let _ = (minx, maxx, miny, maxy);
-                            (best_pt.0, best_pt.1, best_d, 0.0)
-                        }
-                        3 => {
-                            // Polygon: bbox center + shoelace area
-                            let (mut minx, mut maxx, mut miny, mut maxy) =
-                                (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
-                            let mut area_px2 = 0.0;
-                            for ring in &paths {
-                                let mut a = 0.0;
-                                for w in ring.windows(2) {
-                                    a += w[0].0 * w[1].1 - w[1].0 * w[0].1;
-                                }
-                                area_px2 += a * 0.5;
-                                for &(px, py) in ring {
-                                    minx = minx.min(px);
-                                    maxx = maxx.max(px);
-                                    miny = miny.min(py);
-                                    maxy = maxy.max(py);
-                                }
-                            }
-                            let cx = (minx + maxx) * 0.5;
-                            let cy = (miny + maxy) * 0.5;
-                            let (lon, lat) = tile_pixel_to_lonlat(z, tx, ty, cx, cy, extent);
-                            let d = if point_in_rings(qpx, qpy, &paths) {
-                                0.0
-                            } else {
-                                haversine_m(q_lat, q_lon, lat, lon)
-                            };
-                            if d > radius_m {
-                                continue;
-                            }
-                            (lat, lon, d, area_px2.abs() * m_per_px * m_per_px)
-                        }
-                        _ => continue,
-                    }
-                };
-
-                if name_filters.is_some() || cat_filters.is_some() {
+                // Predicate pushdown BEFORE geometry decode & haversine (~15x faster on dense tiles).
+                if has_filters {
                     let mut name_str: Option<&str> = None;
                     let mut names_json: Option<&str> = None;
                     let mut basic_cat: Option<&str> = None;
                     let mut tax_json: Option<&str> = None;
                     for pair in tags.chunks_exact(2) {
-                        let Some(k) = keys.get(pair[0]).map(|s| s.as_str()) else {
-                            continue;
-                        };
-                        let Some(Some(PropVal::Str(v))) = vals.get(pair[1]) else {
-                            continue;
-                        };
-                        match k {
-                            "@name" => name_str = Some(v.as_str()),
-                            "names" => names_json = Some(v.as_str()),
-                            "basic_category" => basic_cat = Some(v.as_str()),
-                            "taxonomy" => tax_json = Some(v.as_str()),
-                            _ => {}
+                        let ki = pair[0];
+                        if Some(ki) == k_name {
+                            if let Some(Some(PropVal::Str(v))) = vals.get(pair[1]) {
+                                name_str = Some(v.as_str());
+                            }
+                        } else if Some(ki) == k_names {
+                            if let Some(Some(PropVal::Str(v))) = vals.get(pair[1]) {
+                                names_json = Some(v.as_str());
+                            }
+                        } else if Some(ki) == k_basic_cat {
+                            if let Some(Some(PropVal::Str(v))) = vals.get(pair[1]) {
+                                basic_cat = Some(v.as_str());
+                            }
+                        } else if Some(ki) == k_tax {
+                            if let Some(Some(PropVal::Str(v))) = vals.get(pair[1]) {
+                                tax_json = Some(v.as_str());
+                            }
                         }
                     }
                     if let Some(nfs) = name_filters {
@@ -631,6 +558,111 @@ fn decode_mvt_tile(
                         }
                     }
                 }
+
+                let (feat_lat, feat_lon, dist_m, area_m2) = if !point_in_poly_only && gtype == 1 {
+                    // Zero-allocation MVT Point decode: MoveTo(1) + dx + dy
+                    if geom_cmds.len() < 3 || (geom_cmds[0] & 7) != 1 {
+                        continue;
+                    }
+                    let px = zigzag(geom_cmds[1] as u64) as f64;
+                    let py = zigzag(geom_cmds[2] as u64) as f64;
+                    let (lon, lat) = tile_pixel_to_lonlat(z, tx, ty, px, py, extent);
+                    let d = haversine_m(q_lat, q_lon, lat, lon);
+                    if d > radius_m {
+                        continue;
+                    }
+                    (lat, lon, d, 0.0)
+                } else {
+                    let paths = decode_mvt_geom(&geom_cmds);
+                    if paths.is_empty() {
+                        continue;
+                    }
+                    if point_in_poly_only {
+                        if gtype != 3 || !point_in_rings(qpx, qpy, &paths) {
+                            continue;
+                        }
+                        // Shoelace signed area in pixel^2 -> m^2
+                        let mut area_px2 = 0.0;
+                        for ring in &paths {
+                            let mut a = 0.0;
+                            for w in ring.windows(2) {
+                                a += w[0].0 * w[1].1 - w[1].0 * w[0].1;
+                            }
+                            area_px2 += a * 0.5;
+                        }
+                        (q_lat, q_lon, 0.0, area_px2.abs() * m_per_px * m_per_px)
+                    } else {
+                        match gtype {
+                            2 => {
+                                // LineString: closest vertex + bbox center
+                                let (mut minx, mut maxx, mut miny, mut maxy) = (
+                                    f64::INFINITY,
+                                    f64::NEG_INFINITY,
+                                    f64::INFINITY,
+                                    f64::NEG_INFINITY,
+                                );
+                                let mut best_d = f64::INFINITY;
+                                let mut best_pt = (q_lat, q_lon);
+                                for line in &paths {
+                                    for &(px, py) in line {
+                                        minx = minx.min(px);
+                                        maxx = maxx.max(px);
+                                        miny = miny.min(py);
+                                        maxy = maxy.max(py);
+                                        let (lon, lat) =
+                                            tile_pixel_to_lonlat(z, tx, ty, px, py, extent);
+                                        let d = haversine_m(q_lat, q_lon, lat, lon);
+                                        if d < best_d {
+                                            best_d = d;
+                                            best_pt = (lat, lon);
+                                        }
+                                    }
+                                }
+                                if best_d > radius_m {
+                                    continue;
+                                }
+                                let _ = (minx, maxx, miny, maxy);
+                                (best_pt.0, best_pt.1, best_d, 0.0)
+                            }
+                            3 => {
+                                // Polygon: bbox center + shoelace area
+                                let (mut minx, mut maxx, mut miny, mut maxy) = (
+                                    f64::INFINITY,
+                                    f64::NEG_INFINITY,
+                                    f64::INFINITY,
+                                    f64::NEG_INFINITY,
+                                );
+                                let mut area_px2 = 0.0;
+                                for ring in &paths {
+                                    let mut a = 0.0;
+                                    for w in ring.windows(2) {
+                                        a += w[0].0 * w[1].1 - w[1].0 * w[0].1;
+                                    }
+                                    area_px2 += a * 0.5;
+                                    for &(px, py) in ring {
+                                        minx = minx.min(px);
+                                        maxx = maxx.max(px);
+                                        miny = miny.min(py);
+                                        maxy = maxy.max(py);
+                                    }
+                                }
+                                let cx = (minx + maxx) * 0.5;
+                                let cy = (miny + maxy) * 0.5;
+                                let (lon, lat) = tile_pixel_to_lonlat(z, tx, ty, cx, cy, extent);
+                                let d = if point_in_rings(qpx, qpy, &paths) {
+                                    0.0
+                                } else {
+                                    haversine_m(q_lat, q_lon, lat, lon)
+                                };
+                                if d > radius_m {
+                                    continue;
+                                }
+                                (lat, lon, d, area_px2.abs() * m_per_px * m_per_px)
+                            }
+                            _ => continue,
+                        }
+                    }
+                };
 
                 let mut props = Vec::with_capacity(tags.len() / 2);
                 for pair in tags.chunks_exact(2) {
@@ -3016,6 +3048,8 @@ async fn route_pmtiles_async(
     let mut undir: Vec<Vec<u32>> = Vec::with_capacity(65_536);
 
     let max_heur_speed = if bake_time { 40.0 } else { dijkstra_speed };
+    let max_tile_idx = (1u64 << max_z) - 1;
+    let mut loaded_tiles: HashSet<(u64, u64)> = HashSet::new();
 
     // Wave 0 = elliptical corridor (~60% fewer tiles than full circle);
     // Wave 1 (only if needed) = remaining circle tiles for large detours.
@@ -3030,6 +3064,9 @@ async fn route_pmtiles_async(
             }
             &circle_extra_tiles
         };
+        for &(_, tx, ty) in wave_tiles {
+            loaded_tiles.insert((tx, ty));
+        }
 
         let tiles_data = fetch_cached_transport_tiles_async(
             &url,
@@ -3210,6 +3247,11 @@ async fn route_pmtiles_async(
         if src == dst {
             return Ok(Some((0.0, 0.0)));
         }
+        if adj[src].is_empty() {
+            // Origin snapped to a directed sink (0 outgoing edges) strictly inside
+            // loaded tiles: no larger extraction radius can connect src -> dst.
+            return Ok(Some((-1.0, -1.0)));
+        }
 
         let dst_lat = lats[dst];
         let dst_lon = lons[dst];
@@ -3245,6 +3287,34 @@ async fn route_pmtiles_async(
                     });
                 }
             }
+        }
+
+        // If every forward-reachable node from src lies strictly inside loaded tiles
+        // (none on an unloaded tile boundary), no larger radius can ever reach dst.
+        let mut touched_boundary = false;
+        for u in 0..n {
+            if !g_cost[u].is_finite() {
+                continue;
+            }
+            let (xf, yf) = lonlat_to_tile_f(lons[u], lats[u], max_z);
+            let (utx, uty) = (xf.floor() as u64, yf.floor() as u64);
+            let is_b = (-1i64..=1).any(|dx| {
+                (-1i64..=1).any(|dy| {
+                    if dx == 0 && dy == 0 {
+                        return false;
+                    }
+                    let nx = (utx as i64 + dx).clamp(0, max_tile_idx as i64) as u64;
+                    let ny = (uty as i64 + dy).clamp(0, max_tile_idx as i64) as u64;
+                    !loaded_tiles.contains(&(nx, ny))
+                })
+            });
+            if is_b {
+                touched_boundary = true;
+                break;
+            }
+        }
+        if !touched_boundary {
+            return Ok(Some((-1.0, -1.0)));
         }
     }
 

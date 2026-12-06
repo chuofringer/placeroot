@@ -1294,11 +1294,41 @@ def _pmtiles_find_places(
     brand_needle = brand.lower() if brand else None
 
     eff_radius = geo.clamp_radius_m(radius_m)
+    eff_rec_types = rec_types
+    if name_needle and not cat_needles and rec_types:
+        _rec_words = (
+            "park",
+            "playground",
+            "beach",
+            "garden",
+            "reserve",
+            "green",
+            "trail",
+            "field",
+            "court",
+            "pitch",
+            "golf",
+            "pool",
+            "stadium",
+            "arena",
+            "zoo",
+            "camp",
+            "forest",
+            "wood",
+            "lake",
+            "river",
+            "square",
+            "plaza",
+            "pier",
+            "island",
+        )
+        if not any(w in name_needle for w in _rec_words):
+            eff_rec_types = ()
     fetched = _pmtiles_fetch_places_and_rec(
         lat,
         lon,
         eff_radius,
-        rec_types,
+        eff_rec_types,
         name_filters=[name_needle] if name_needle else None,
         cat_filters=[n for n, _ in cat_needles] if cat_needles else None,
     )

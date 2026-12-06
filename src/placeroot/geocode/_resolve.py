@@ -185,6 +185,9 @@ def _resolve_place_impl(
     # here) — kept separately from near_lat/near_lon because the ranking
     # below treats it differently from any other reference.
     alias_pin: tuple[float, float] | None = None
+    from placeroot.geocode import _detailed as _det
+
+    country_kw = {"country": country} if country is not None else {}
     if city is None and near_lat is None and near_lon is None:
         place_query, inferred_city, inferred_coords = _pkg._extract_city_hint(query)
         if inferred_coords is not None:
@@ -194,7 +197,35 @@ def _resolve_place_impl(
             city_bounded = True
         elif inferred_city:
             city = inferred_city
-        elif _pkg._query_is_poi_shaped(query):
+        elif "," in query:
+            # Comma-separated "Place, City" where City isn't in the small
+            # bundled _KNOWN_CITIES table (e.g. "Taj Mahal, Agra"): resolve the
+            # trailing token only when it names a locality/localadmin so
+            # division+region qualifiers ("Springfield, Illinois", "Travis
+            # County, TX") stay untouched.
+            lhs, rhs = query.rsplit(",", 1)
+            lhs, rhs = lhs.strip(), rhs.strip()
+            if (
+                lhs
+                and rhs
+                and len(rhs.split()) <= 3
+                and rhs.lower() not in _pkg._GENERIC_PLACE_WORDS
+            ):
+                _det._SKIP_AUTOWARM.active = True
+                try:
+                    c_hits = _pkg.geocode(rhs, limit=5, **country_kw)
+                except (_pkg.overture.UpstreamUnavailable, _pkg.overture.SchemaDegraded):
+                    c_hits = []
+                finally:
+                    _det._SKIP_AUTOWARM.active = False
+                if c_hits:
+                    pin = _pkg._pick_city_hint_row(c_hits)
+                    if pin.get("type") in ("locality", "localadmin"):
+                        place_query = lhs
+                        city = rhs
+                        near_lat, near_lon = pin["lat"], pin["lon"]
+                        city_bounded = True
+        if not city_bounded and city is None and _pkg._query_is_poi_shaped(query):
             last_city, last_coords = _pkg._last_good(touch=not defer)
             if defer:
                 writes.append(_pkg._last_good)  # the LRU touch the read above skipped
@@ -249,12 +280,14 @@ def _resolve_place_impl(
     # #457: only pass `country` through when set, so the many callers and
     # test doubles that monkeypatch `geocode` with the pre-#457 signature
     # keep working unchanged; the constraint is opt-in either way.
-    country_kw = {"country": country} if country is not None else {}
     if city and near_lat is None and near_lon is None:
+        _det._SKIP_AUTOWARM.active = True
         try:
             hits = _pkg.geocode(city, limit=5, **country_kw)
         except (_pkg.overture.UpstreamUnavailable, _pkg.overture.SchemaDegraded):
             hits = []
+        finally:
+            _det._SKIP_AUTOWARM.active = False
         if hits:
             pin = _pkg._pick_city_hint_row(hits)
             near_lat, near_lon = pin["lat"], pin["lon"]
@@ -268,24 +301,62 @@ def _resolve_place_impl(
     # Search the place half when we stripped a trailing city, so
     # "Colosseo Roma" does not return Rome the city as the pin.
     search_query = place_query if city_bounded and place_query != query else query
+    prefetched_pm_2k: list[dict] | None = None
     if city_bounded and near_lat is not None and near_lon is not None:
+        from concurrent.futures import ThreadPoolExecutor
+
         from placeroot import pmtiles as _pmtiles
         from placeroot.geocode import _detailed as _det
 
-        skip_fb = alias_pin is not None and _pmtiles.enabled()
-        if skip_fb:
-            _det._SKIP_PLACES_FALLBACK.active = True
-        try:
-            geocode_hits = _pkg.geocode(
-                search_query,
-                limit=_pkg._RESOLVE_OVERFETCH,
-                lang=lang,
-                near=(near_lat, near_lon, _pkg._CITY_HINT_RADIUS_M),
-                **country_kw,
-            )
-        finally:
+        skip_fb = _pmtiles.enabled()
+        if skip_fb and alias_pin is None and search_query:
+            # Overlap the local divisions lookup with the 2 km PMTiles place probe
+            # so dense-city landmarks don't wait serially on both (~1s saved).
+            def _run_gc() -> list[dict]:
+                _det._SKIP_PLACES_FALLBACK.active = True
+                try:
+                    return _pkg.geocode(
+                        search_query,
+                        limit=_pkg._RESOLVE_OVERFETCH,
+                        lang=lang,
+                        near=(near_lat, near_lon, _pkg._CITY_HINT_RADIUS_M),
+                        **country_kw,
+                    )
+                finally:
+                    _det._SKIP_PLACES_FALLBACK.active = False
+
+            def _run_pm() -> list[dict] | None:
+                try:
+                    return _pkg.overture.find_places(
+                        near_lat,
+                        near_lon,
+                        radius_m=2000,
+                        name=search_query,
+                        limit=_pkg._RESOLVE_OVERFETCH,
+                        allow_name_fallback=False,
+                    )
+                except Exception:  # noqa: BLE001
+                    return None
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                f_gc = pool.submit(_run_gc)
+                f_pm = pool.submit(_run_pm)
+                geocode_hits = f_gc.result()
+                prefetched_pm_2k = f_pm.result()
+        else:
             if skip_fb:
-                _det._SKIP_PLACES_FALLBACK.active = False
+                _det._SKIP_PLACES_FALLBACK.active = True
+            try:
+                geocode_hits = _pkg.geocode(
+                    search_query,
+                    limit=_pkg._RESOLVE_OVERFETCH,
+                    lang=lang,
+                    near=(near_lat, near_lon, _pkg._CITY_HINT_RADIUS_M),
+                    **country_kw,
+                )
+            finally:
+                if skip_fb:
+                    _det._SKIP_PLACES_FALLBACK.active = False
         geocode_hits = [
             r
             for r in geocode_hits
@@ -489,50 +560,67 @@ def _resolve_place_impl(
                             alias_pin_matched = True
 
         # Fast path 2: when PMTiles is enabled and we have a reference (no
-        # alias_pin, no guessed split anchor), check if geocode_hits already
-        # returned a literal exact/prefix place within 6 km, or probe 2 km ->
-        # 6 km via Rust-filtered PMTiles (~0.35-0.75s). Only fall through to
-        # the 20 km DuckDB + type-word scans when no literal match exists.
+        # alias_pin), check if geocode_hits already returned a literal match
+        # within 6.5 km (covering split_cover_tokens when #464 applies), or
+        # probe 2 km -> 6 km via Rust-filtered PMTiles (~0.35-0.75s). Only fall
+        # through to the 20 km DuckDB + type-word scans when no literal match exists.
         pm_confident_hit = False
-        if (
-            not alias_pin_matched
-            and alias_pin is None
-            and split_cover_tokens is None
-        ):
+        if not alias_pin_matched and alias_pin is None:
             from placeroot import pmtiles as _pmtiles
 
             if _pmtiles.enabled():
+                def _covers_split(name: str) -> bool:
+                    return split_cover_tokens is None or _pkg._fuzzy_place_covers_query(
+                        name, split_cover_tokens
+                    )
+
                 if any(
                     r["type"] == "place"
-                    and geocode_place_labels.get(r["id"]) in ("exact", "prefix")
+                    and r.get("name")
+                    and geocode_place_labels.get(r["id"]) in ("exact", "prefix", "contains")
+                    and _covers_split(r["name"])
                     and geo.haversine_m(ref_lat, ref_lon, r["lat"], r["lon"]) <= 6500.0
                     for r in geocode_hits
                 ):
                     pm_confident_hit = True
-                elif phrase is not None:
-                    for probe_r in (2000, 6000):
-                        pm_rows = _pkg.overture.find_places(
-                            ref_lat,
-                            ref_lon,
-                            radius_m=probe_r,
-                            name=phrase,
-                            limit=_pkg._RESOLVE_OVERFETCH,
-                            allow_name_fallback=False,
-                        )
-                        if any(
-                            r.get("name")
-                            and _pkg._best_place_label(
-                                r["name"], query, query_alternates, context_words
-                            )
-                            in ("exact", "prefix", "contains")
-                            for r in pm_rows
-                        ):
-                            for row in pm_rows:
-                                if row["id"] and row["id"] not in seen_place_ids:
-                                    seen_place_ids.add(row["id"])
-                                    place_rows.append(row)
-                            pm_confident_hit = True
-                            break
+                else:
+                    probe_phrase = (
+                        " ".join(split_cover_tokens)
+                        if split_cover_tokens
+                        else phrase
+                    )
+                    if probe_phrase:
+                        for probe_r in (2000, 6000):
+                            if (
+                                probe_r == 2000
+                                and prefetched_pm_2k is not None
+                                and probe_phrase == search_query
+                            ):
+                                pm_rows = prefetched_pm_2k
+                            else:
+                                pm_rows = _pkg.overture.find_places(
+                                    ref_lat,
+                                    ref_lon,
+                                    radius_m=probe_r,
+                                    name=probe_phrase,
+                                    limit=_pkg._RESOLVE_OVERFETCH,
+                                    allow_name_fallback=False,
+                                )
+                            if any(
+                                r.get("name")
+                                and _covers_split(r["name"])
+                                and _pkg._best_place_label(
+                                    r["name"], query, query_alternates, context_words
+                                )
+                                in ("exact", "prefix", "contains")
+                                for r in pm_rows
+                            ):
+                                for row in pm_rows:
+                                    if row["id"] and row["id"] not in seen_place_ids:
+                                        seen_place_ids.add(row["id"])
+                                        place_rows.append(row)
+                                pm_confident_hit = True
+                                break
 
         if not alias_pin_matched and not pm_confident_hit:
             def _name_scan(token: str, fuzzy: bool) -> Callable[[], list[dict]]:

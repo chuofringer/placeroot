@@ -9,6 +9,7 @@ from placeroot.geocode._ranking import DEFAULT_LIMIT
 
 _pkg = _sys.modules["placeroot.geocode"]
 _SKIP_PLACES_FALLBACK = threading.local()
+_SKIP_AUTOWARM = threading.local()
 
 
 def geocode(
@@ -810,7 +811,7 @@ def geocode_detailed(
             entry["name_primary"] = entry["name"]
             entry["name"] = variant
         out.append(entry)
-    if out:
+    if out and not getattr(_SKIP_AUTOWARM, "active", False):
         _pkg._kick_autowarm(out[0])
     result = {"results": out}
     fuzzy_out = [row for row in candidates[:limit] if row.get("_fuzzy")]

@@ -3774,6 +3774,10 @@ def route(
         )
         if pm_res is not None:
             duration_s, distance_m = pm_res
+            if duration_s < 0.0:
+                return _no_route_result(
+                    from_lat, from_lon, to_lat, to_lon, mode, avoid=avoid_classes
+                )
             result = {
                 "distance_m": round(distance_m, 1),
                 "duration_s": round(duration_s, 1),
