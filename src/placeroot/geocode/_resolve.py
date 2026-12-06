@@ -458,67 +458,139 @@ def _resolve_place_impl(
         name_tokens = list(tokens) if geocode_places < limit else []
         phrase = name_tokens[0] if name_tokens and name_tokens[0] == search_query else None
 
-        def _name_scan(token: str, fuzzy: bool) -> Callable[[], list[dict]]:
-            return lambda: _pkg.overture.find_places(
-                ref_lat,
-                ref_lon,
-                radius_m=_pkg._RESOLVE_PLACE_RADIUS_M,
-                name=token,
-                limit=_pkg._RESOLVE_OVERFETCH,
-                **({} if fuzzy else _pkg._find_places_kwargs(fuzzy_fallback=False)),
-            )
+        # Fast path 1 (#481): when a curated alias_pin exists, check its tight
+        # _ALIAS_PIN_RADIUS_M window first (hits PMTiles in ~0.4s instead of
+        # scanning 20 km across a whole metro). If it already yields a place
+        # matching the query/aliases, the pinned-first sort guarantees it wins
+        # and we can skip the expensive 20 km token scans.
+        alias_pin_scanned = False
+        alias_pin_matched = False
+        if alias_pin is not None:
+            from placeroot import pmtiles as _pmtiles
 
-        first_round: list[Callable[[], list[dict]]] = []
-        if phrase is not None:
-            first_round.append(_name_scan(phrase, fuzzy=True))
-        if type_token is not None:
-            first_round.append(
-                lambda: _pkg._type_scan_rows(ref_lat, ref_lon, type_slugs, type_token)
-            )  # noqa: E501
-        first_rows = _pkg._run_place_scans(first_round)
-        phrase_rows = first_rows.pop(0) if phrase is not None else []
-        type_rows = first_rows.pop(0) if type_token is not None else []
-        confident = (
-            alias_pin is None
+            if _pmtiles.enabled():
+                alias_pin_scanned = True
+                for row in _pkg.overture.find_places(
+                    alias_pin[0],
+                    alias_pin[1],
+                    radius_m=_pkg._ALIAS_PIN_RADIUS_M,
+                    limit=_pkg._ALIAS_PIN_SCAN_LIMIT,
+                ):
+                    if row["id"] and row["id"] not in seen_place_ids:
+                        seen_place_ids.add(row["id"])
+                        place_rows.append(row)
+                        if row.get("name") and (
+                            _pkg._best_place_label(
+                                row["name"], query, query_alternates, context_words
+                            )
+                            is not None
+                        ):
+                            alias_pin_matched = True
+
+        # Fast path 2: when PMTiles is enabled and we have a phrase + reference
+        # (no alias_pin, no guessed split anchor), probe within 2 km first
+        # (~0.5s via PMTiles). Most city-center landmarks sit inside 2 km of
+        # the city centroid; if that yields a confident match, skip the 20 km
+        # DuckDB scan.
+        pm_confident_hit = False
+        if (
+            not alias_pin_matched
+            and alias_pin is None
             and split_cover_tokens is None
-            and (
-                any(
-                    r["name"]
-                    and not r.get("matched_by")
-                    and _pkg._best_place_label(r["name"], query, query_alternates, context_words)
-                    == _pkg._CONFIDENT_PLACE_LABEL
-                    for r in phrase_rows
+            and phrase is not None
+            and type_token is None
+        ):
+            from placeroot import pmtiles as _pmtiles
+
+            if _pmtiles.enabled():
+                pm_rows = _pkg.overture.find_places(
+                    ref_lat,
+                    ref_lon,
+                    radius_m=2000,
+                    name=phrase,
+                    limit=_pkg._RESOLVE_OVERFETCH,
+                    allow_name_fallback=False,
                 )
-                or any(
-                    r["name"] and _pkg._fuzzy_place_covers_query(r["name"], gate_tokens)
-                    for r in type_rows
+                if any(
+                    r.get("name")
+                    and _pkg._best_place_label(
+                        r["name"], query, query_alternates, context_words
+                    )
+                    == _pkg._CONFIDENT_PLACE_LABEL
+                    for r in pm_rows
+                ):
+                    for row in pm_rows:
+                        if row["id"] and row["id"] not in seen_place_ids:
+                            seen_place_ids.add(row["id"])
+                            place_rows.append(row)
+                    pm_confident_hit = True
+
+        if not alias_pin_matched and not pm_confident_hit:
+            def _name_scan(token: str, fuzzy: bool) -> Callable[[], list[dict]]:
+                return lambda: _pkg.overture.find_places(
+                    ref_lat,
+                    ref_lon,
+                    radius_m=_pkg._RESOLVE_PLACE_RADIUS_M,
+                    name=token,
+                    limit=_pkg._RESOLVE_OVERFETCH,
+                    **({} if fuzzy else _pkg._find_places_kwargs(fuzzy_fallback=False)),
+                )
+
+            first_round: list[Callable[[], list[dict]]] = []
+            if phrase is not None:
+                first_round.append(_name_scan(phrase, fuzzy=True))
+            if type_token is not None:
+                first_round.append(
+                    lambda: _pkg._type_scan_rows(ref_lat, ref_lon, type_slugs, type_token)
+                )  # noqa: E501
+            first_rows = _pkg._run_place_scans(first_round)
+            phrase_rows = first_rows.pop(0) if phrase is not None else []
+            type_rows = first_rows.pop(0) if type_token is not None else []
+            confident = (
+                alias_pin is None
+                and split_cover_tokens is None
+                and (
+                    any(
+                        r["name"]
+                        and not r.get("matched_by")
+                        and _pkg._best_place_label(
+                            r["name"], query, query_alternates, context_words
+                        )
+                        == _pkg._CONFIDENT_PLACE_LABEL
+                        for r in phrase_rows
+                    )
+                    or any(
+                        r["name"] and _pkg._fuzzy_place_covers_query(r["name"], gate_tokens)
+                        for r in type_rows
+                    )
                 )
             )
-        )
-        word_tokens = [] if confident else [t for t in name_tokens if t != phrase]
-        word_rows = _pkg._run_place_scans([_name_scan(t, fuzzy=False) for t in word_tokens])
-        for token, rows in [(phrase, phrase_rows), *zip(word_tokens, word_rows)]:
-            for row in rows:
+            word_tokens = [] if confident else [t for t in name_tokens if t != phrase]
+            word_rows = _pkg._run_place_scans([_name_scan(t, fuzzy=False) for t in word_tokens])
+            for token, rows in [(phrase, phrase_rows), *zip(word_tokens, word_rows)]:
+                for row in rows:
+                    if row["id"] and row["id"] not in seen_place_ids:
+                        seen_place_ids.add(row["id"])
+                        if row.get("matched_by"):
+                            # Which token the #373 fallback actually matched
+                            # this row against — the #374 gate below trusts
+                            # the fuzzy label only when that was the whole
+                            # query.
+                            row["_matched_token"] = token
+                        place_rows.append(row)
+            for row in type_rows:
                 if row["id"] and row["id"] not in seen_place_ids:
                     seen_place_ids.add(row["id"])
-                    if row.get("matched_by"):
-                        # Which token the #373 fallback actually matched
-                        # this row against — the #374 gate below trusts
-                        # the fuzzy label only when that was the whole
-                        # query.
-                        row["_matched_token"] = token
                     place_rows.append(row)
-        for row in type_rows:
-            if row["id"] and row["id"] not in seen_place_ids:
-                seen_place_ids.add(row["id"])
-                place_rows.append(row)
-                continue
-            # Already in hand from a name scan — carry the tag over so
-            # the grading below sees the row for the kind it is.
-            for held in place_rows:
-                if held["id"] == row["id"]:
-                    held["_type_scan"] = True
-                    break
+                    continue
+                # Already in hand from a name scan — carry the tag over so
+                # the grading below sees the row for the kind it is.
+                for held in place_rows:
+                    if held["id"] == row["id"]:
+                        held["_type_scan"] = True
+                        break
+    else:
+        alias_pin_scanned = False
 
     # #481: the alias pin is a curated coordinate for a specific landmark,
     # so look at what actually stands there. The name-filtered scans above
@@ -531,7 +603,7 @@ def _resolve_place_impl(
     # a label against the query or an alias spelling below, so the shops
     # and bus stops sharing the square are dropped as unrelated, exactly as
     # a per-token hit would be.
-    if alias_pin is not None:
+    if alias_pin is not None and not alias_pin_scanned:
         pinned_ids = {r["id"] for r in place_rows}
         for row in _pkg.overture.find_places(
             alias_pin[0],

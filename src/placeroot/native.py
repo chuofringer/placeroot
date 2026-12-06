@@ -68,3 +68,34 @@ def pmtiles_query(
     return _impl.pmtiles_query(
         url, root_bytes, layers, lat, lon, radius_m, point_in_poly_only, cache_dir
     )
+
+
+def pmtiles_build_graph(
+    url: str,
+    root_bytes: bytes,
+    lat: float,
+    lon: float,
+    radius_m: float,
+    excluded_classes: list[str],
+    mode: str,
+    respects_oneway: bool,
+    bake_time: bool,
+    cache_dir: str,
+    max_tiles: int = 100,
+) -> tuple | None:
+    """Build routing graph arrays directly from Overture transportation.pmtiles."""
+    if _impl is None or not hasattr(_impl, "pmtiles_build_graph"):
+        return None
+    return _impl.pmtiles_build_graph(
+        url,
+        root_bytes,
+        lat,
+        lon,
+        radius_m,
+        excluded_classes,
+        mode,
+        respects_oneway,
+        bake_time,
+        cache_dir,
+        max_tiles,
+    )

@@ -640,6 +640,80 @@ def _query_places_fallback(
     rather than paying two unprunable scans of the live base theme per
     lookup — see recreation._from_source.
     """
+    # Fast path: when anchored, probe a 2 km PMTiles window around the anchor
+    # first (~0.4-0.6s cold) before falling back to the 20 km DuckDB scan.
+    if anchor is not None:
+        from placeroot import pmtiles as _pmtiles
+
+        if _pmtiles.enabled():
+            lat, lon = anchor
+            fetched = _pkg.overture._pmtiles_fetch_places_and_rec(lat, lon, 2000.0, None)
+            if fetched is not None:
+                places_feats, base_feats = fetched
+                q_low = query.lower()
+                also_low = also.lower() if (also and also != query) else None
+                toks_low = [t.lower() for t in _pkg._significant_tokens(query) if len(t) >= 3][:8]
+
+                def _pm_name_matches(nm: str) -> bool:
+                    nl = nm.lower()
+                    if q_low in nl:
+                        return True
+                    if also_low and also_low in nl:
+                        return True
+                    if len(toks_low) >= 2 and all(t in nl for t in toks_low):
+                        return True
+                    return False
+
+                hits: list[dict] = []
+                for _layer, feat_lat, feat_lon, _dist, _area, props in places_feats:
+                    pname = _pmtiles.primary_name(props)
+                    if not pname or not _pm_name_matches(pname):
+                        continue
+                    conf = props.get("confidence")
+                    tax = _pmtiles.parse_json_prop(props.get("taxonomy"))
+                    cat = tax.get("primary") if isinstance(tax, dict) else None
+                    hits.append(
+                        {
+                            "id": props.get("id"),
+                            "name": pname,
+                            "subtype": "place",
+                            "country": None,
+                            "region": None,
+                            "lat": round(feat_lat, 6),
+                            "lon": round(feat_lon, 6),
+                            "admin_context": [],
+                            "_confidence": float(conf) if isinstance(conf, (int, float)) else 0.0,
+                            "_category": cat,
+                        }
+                    )
+                for layer, feat_lat, feat_lon, _dist, _area, props in base_feats:
+                    cls_map = _pkg.overture.recreation.SOURCES.get(layer)
+                    if not cls_map:
+                        continue
+                    slug = cls_map.get(props.get("class"))
+                    if not slug:
+                        continue
+                    rname = _pmtiles.primary_name(props)
+                    if not rname or not _pm_name_matches(rname):
+                        continue
+                    hits.append(
+                        {
+                            "id": props.get("id"),
+                            "name": rname,
+                            "subtype": "place",
+                            "country": None,
+                            "region": None,
+                            "lat": round(feat_lat, 6),
+                            "lon": round(feat_lon, 6),
+                            "admin_context": [],
+                            "_confidence": 0.0,
+                            "_category": slug,
+                        }
+                    )
+                if hits:
+                    hits.sort(key=lambda r: r["_confidence"], reverse=True)
+                    return hits[: _pkg.DIVISION_OVERFETCH]
+
     glob = _pkg.overture.upstream_glob(theme="places", type_="place")
     cols = _pkg.overture.probe_schema(glob)
     if cols is not None and "names" not in cols:

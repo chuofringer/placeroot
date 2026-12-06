@@ -1394,6 +1394,50 @@ def build_graph(
         raise RadiusTooLarge(radius_m, max_radius_m)
 
     bake_time = mode == "drive" and speed_m_s is None
+    excluded_classes = _excluded_classes_for(mode, avoid)
+    if not want_shapes:
+        from placeroot import pmtiles
+
+        pm_graph = pmtiles.build_graph(
+            lat,
+            lon,
+            radius_m,
+            sorted(excluded_classes),
+            mode,
+            config["respects_oneway"],
+            bake_time,
+            max_tiles=400,
+        )
+        if pm_graph is not None:
+            (
+                node_ids,
+                lats,
+                lons,
+                edge_a,
+                edge_b,
+                weights,
+                lengths,
+                directed,
+                edge_names,
+            ) = pm_graph
+            graph = Graph()
+            graph.has_shapes = False
+            graph.weight_is_time = bake_time
+            graph.truncated = False
+            for node_id, nlat, nlon in zip(node_ids, lats, lons):
+                graph.add_node(node_id, nlat, nlon)
+            for a, b, weight, length_m, is_directed, ename in zip(
+                edge_a, edge_b, weights, lengths, directed, edge_names
+            ):
+                graph.add_edge(
+                    node_ids[a],
+                    node_ids[b],
+                    weight,
+                    length_m,
+                    directed=is_directed,
+                    name=ename,
+                )
+            return graph
 
     upstream = _upstream_glob()
     missing = set(_check_schema(upstream))

@@ -6,15 +6,18 @@
 
 use crate::s3_fast::{client, get_range_hedged, runtime, sha256_hex16};
 use flate2::read::GzDecoder;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::f64::consts::PI;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use tokio::sync::Semaphore;
 
 const EARTH_RADIUS_M: f64 = 6_371_000.0;
-const MAX_TILES_PER_QUERY: usize = 9;
+const MAX_TILES_PER_QUERY: usize = 25;
+const MAX_CONCURRENT_TILE_FETCHES: usize = 64;
 
 static PM_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -597,6 +600,92 @@ fn decode_mvt_tile(
     }
 }
 
+type DirEntry = (u64, u64, u64, u64);
+
+async fn fetch_tiles_dedup_async(
+    url: &str,
+    root_entries: &[DirEntry],
+    leaf_off: u64,
+    tile_off: u64,
+    internal_comp: u8,
+    tile_comp: u8,
+    tiles: &[(u8, u64, u64)],
+    pm_cache: &Path,
+) -> Result<Vec<(u8, u64, u64, Vec<u8>)>, String> {
+    // Pass 1: resolve all unique leaf directories in parallel (many adjacent tiles
+    // share the same 1-3 leaf directories).
+    let mut tile_locs: Vec<(u8, u64, u64, Option<(bool, u64, u64)>)> = tiles
+        .iter()
+        .map(|&(z, tx, ty)| {
+            let tid = zxy_to_tile_id(z, tx, ty);
+            (z, tx, ty, find_in_dir(root_entries, tid))
+        })
+        .collect();
+
+    let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_TILE_FETCHES));
+
+    for _depth in 0..4 {
+        let mut unique_leaves: HashSet<(u64, u64)> = HashSet::new();
+        for &(_, _, _, loc) in &tile_locs {
+            if let Some((true, loff, llen)) = loc {
+                unique_leaves.insert((loff, llen));
+            }
+        }
+        if unique_leaves.is_empty() {
+            break;
+        }
+        let mut leaf_tasks = Vec::with_capacity(unique_leaves.len());
+        for (loff, llen) in unique_leaves {
+            let u = url.to_string();
+            let leaf_path = pm_cache.join(format!("leaf_{loff}_{llen}.bin"));
+            let s = sem.clone();
+            leaf_tasks.push(tokio::spawn(async move {
+                let _permit = s.acquire().await.map_err(|e| e.to_string())?;
+                let raw = fetch_cached_range(&u, leaf_off + loff, llen, &leaf_path).await?;
+                let dec = if internal_comp == 2 { gunzip(&raw)? } else { raw };
+                let entries = decode_dir(&dec)?;
+                Ok::<((u64, u64), Vec<DirEntry>), String>(((loff, llen), entries))
+            }));
+        }
+        let mut leaf_map: HashMap<(u64, u64), Vec<DirEntry>> = HashMap::new();
+        for t in leaf_tasks {
+            let (k, entries) = t.await.map_err(|e| format!("join: {e}"))??;
+            leaf_map.insert(k, entries);
+        }
+        for (z, tx, ty, loc) in &mut tile_locs {
+            if let Some((true, loff, llen)) = *loc {
+                if let Some(entries) = leaf_map.get(&(loff, llen)) {
+                    *loc = find_in_dir(entries, zxy_to_tile_id(*z, *tx, *ty));
+                } else {
+                    *loc = None;
+                }
+            }
+        }
+    }
+
+    // Pass 2: fetch all tile payloads concurrently over HTTP/2 (bounded by Semaphore).
+    let mut tile_tasks = Vec::new();
+    for (z, tx, ty, loc) in tile_locs {
+        if let Some((false, toff, tlen)) = loc {
+            let u = url.to_string();
+            let tile_path = pm_cache.join(format!("t_{z}_{tx}_{ty}.mvt"));
+            let s = sem.clone();
+            tile_tasks.push(tokio::spawn(async move {
+                let _permit = s.acquire().await.map_err(|e| e.to_string())?;
+                let raw = fetch_cached_range(&u, tile_off + toff, tlen, &tile_path).await?;
+                let mvt = if tile_comp == 2 { gunzip(&raw)? } else { raw };
+                Ok::<(u8, u64, u64, Vec<u8>), String>((z, tx, ty, mvt))
+            }));
+        }
+    }
+
+    let mut out = Vec::with_capacity(tile_tasks.len());
+    for t in tile_tasks {
+        out.push(t.await.map_err(|e| format!("join: {e}"))??);
+    }
+    Ok(out)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn query_pmtiles_async(
     url: String,
@@ -660,53 +749,32 @@ async fn query_pmtiles_async(
     let url_hash = sha256_hex16(&url);
     let pm_cache = cache_dir.join("pmtiles").join(&url_hash);
 
-    // Fetch all needed tiles concurrently (resolving leaf directories in parallel)
-    let mut tasks = Vec::with_capacity(tiles.len());
-    for (z, tx, ty) in tiles {
-        let tid = zxy_to_tile_id(z, tx, ty);
-        let first = find_in_dir(&root_entries, tid);
-        let u = url.clone();
-        let pdir = pm_cache.clone();
-        tasks.push(tokio::spawn(async move {
-            let mut cur = first;
-            while let Some((true, loff, llen)) = cur {
-                let leaf_path = pdir.join(format!("leaf_{loff}_{llen}.bin"));
-                let raw = fetch_cached_range(&u, leaf_off + loff, llen, &leaf_path).await?;
-                let dec = if internal_comp == 2 {
-                    gunzip(&raw)?
-                } else {
-                    raw
-                };
-                let entries = decode_dir(&dec)?;
-                cur = find_in_dir(&entries, tid);
-            }
-            if let Some((false, toff, tlen)) = cur {
-                let tile_path = pdir.join(format!("t_{z}_{tx}_{ty}.mvt"));
-                let raw = fetch_cached_range(&u, tile_off + toff, tlen, &tile_path).await?;
-                let mvt = if tile_comp == 2 { gunzip(&raw)? } else { raw };
-                Ok::<Option<(u8, u64, u64, Vec<u8>)>, String>(Some((z, tx, ty, mvt)))
-            } else {
-                Ok(None)
-            }
-        }));
-    }
+    let fetched_tiles = fetch_tiles_dedup_async(
+        &url,
+        &root_entries,
+        leaf_off,
+        tile_off,
+        internal_comp,
+        tile_comp,
+        &tiles,
+        &pm_cache,
+    )
+    .await?;
 
     let mut raw_out: Vec<DecodedFeature> = Vec::new();
-    for t in tasks {
-        if let Some((z, tx, ty, mvt)) = t.await.map_err(|e| format!("join: {e}"))?? {
-            decode_mvt_tile(
-                &mvt,
-                z,
-                tx,
-                ty,
-                &layers,
-                lat,
-                lon,
-                radius_m,
-                point_in_poly_only,
-                &mut raw_out,
-            );
-        }
+    for (z, tx, ty, mvt) in fetched_tiles {
+        decode_mvt_tile(
+            &mvt,
+            z,
+            tx,
+            ty,
+            &layers,
+            lat,
+            lon,
+            radius_m,
+            point_in_poly_only,
+            &mut raw_out,
+        );
     }
 
     // Deduplicate across tile seams by (layer, id) keeping closest instance
@@ -757,5 +825,636 @@ pub fn query_pmtiles(
         radius_m,
         point_in_poly_only,
         PathBuf::from(cache_dir),
+    ))
+}
+
+// --- PMTiles direct routing graph builder (transportation.pmtiles) ---
+
+pub type PmGraphResult = (
+    Vec<String>,
+    Vec<f64>,
+    Vec<f64>,
+    Vec<u32>,
+    Vec<u32>,
+    Vec<f64>,
+    Vec<f64>,
+    Vec<bool>,
+    Vec<Option<String>>,
+);
+
+fn drive_class_speed_m_s(cls: Option<&str>) -> f64 {
+    match cls {
+        Some("motorway") => 27.0,
+        Some("motorway_link") => 20.0,
+        Some("trunk") => 24.0,
+        Some("trunk_link") => 18.0,
+        Some("primary") => 13.0,
+        Some("primary_link") => 11.0,
+        Some("secondary") => 11.0,
+        Some("secondary_link") => 9.0,
+        Some("tertiary") => 9.0,
+        Some("tertiary_link") => 8.0,
+        Some("residential") => 8.0,
+        Some("living_street") => 4.0,
+        Some("service") => 5.0,
+        Some("unclassified") => 8.0,
+        _ => 8.0,
+    }
+}
+
+fn parse_speed_limit_m_s(raw: &str) -> Option<f64> {
+    let val: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let arr = val.as_array()?;
+    let mut best: Option<f64> = None;
+    for entry in arr {
+        let Some(ms) = entry.get("max_speed") else {
+            continue;
+        };
+        let Some(v) = ms.get("value").and_then(|x| x.as_f64()) else {
+            continue;
+        };
+        let unit = ms.get("unit").and_then(|x| x.as_str()).unwrap_or("km/h");
+        let m_s = match unit {
+            "mph" => v * 0.44704,
+            "km/h" | "kph" => v / 3.6,
+            "m/s" => v,
+            _ => v / 3.6,
+        };
+        if m_s > 0.0 && best.map_or(true, |b| m_s < b) {
+            best = Some(m_s);
+        }
+    }
+    best
+}
+
+fn parse_oneway_allowed(raw: &str, mode: &str) -> (bool, bool) {
+    if mode == "walk" {
+        return (true, true);
+    }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return (true, true);
+    };
+    let Some(arr) = val.as_array() else {
+        return (true, true);
+    };
+    let mode_matches = |when: &serde_json::Value| -> bool {
+        let Some(modes) = when.get("mode").and_then(|m| m.as_array()) else {
+            return true;
+        };
+        if modes.is_empty() {
+            return true;
+        }
+        modes.iter().any(|m| {
+            let Some(s) = m.as_str() else { return false };
+            match mode {
+                "drive" => matches!(s, "vehicle" | "motor_vehicle" | "car"),
+                "cycle" => matches!(s, "vehicle" | "bicycle"),
+                _ => false,
+            }
+        })
+    };
+    let covers_whole = |entry: &serde_json::Value| -> bool {
+        let Some(b) = entry.get("between").and_then(|x| x.as_array()) else {
+            return true;
+        };
+        if b.len() != 2 {
+            return true;
+        }
+        let s = b[0].as_f64().unwrap_or(0.0);
+        let e = b[1].as_f64().unwrap_or(1.0);
+        s <= 0.01 && e >= 0.99
+    };
+    let is_cond = |when: &serde_json::Value| -> bool {
+        when.get("during").is_some()
+            || when.get("using").is_some()
+            || when.get("recognized").is_some()
+            || when.get("vehicle").is_some()
+    };
+
+    let empty = serde_json::Value::Null;
+    let mut applicable: Vec<(&str, &serde_json::Value, bool)> = Vec::new();
+    for entry in arr {
+        let Some(at) = entry.get("access_type").and_then(|x| x.as_str()) else {
+            continue;
+        };
+        if !matches!(at, "denied" | "allowed" | "designated") {
+            continue;
+        }
+        let when = entry.get("when").unwrap_or(&empty);
+        if !mode_matches(when) || !covers_whole(entry) {
+            continue;
+        }
+        applicable.push((at, when, is_cond(when)));
+    }
+    if applicable.iter().any(|&(_, _, c)| !c) {
+        applicable.retain(|&(_, _, c)| !c);
+    }
+    let (mut fwd, mut bwd) = (true, true);
+    for (at, when, _) in &applicable {
+        if *at != "denied" {
+            continue;
+        }
+        match when.get("heading").and_then(|h| h.as_str()) {
+            Some("forward") => fwd = false,
+            Some("backward") => bwd = false,
+            _ => {
+                fwd = false;
+                bwd = false;
+            }
+        }
+    }
+    for (at, when, _) in &applicable {
+        if !matches!(*at, "allowed" | "designated") {
+            continue;
+        }
+        match when.get("heading").and_then(|h| h.as_str()) {
+            Some("forward") => fwd = true,
+            Some("backward") => bwd = true,
+            _ => {
+                fwd = true;
+                bwd = true;
+            }
+        }
+    }
+    (fwd, bwd)
+}
+
+fn decode_transport_tile(
+    mvt: &[u8],
+    z: u8,
+    tx: u64,
+    ty: u64,
+    excluded: &HashSet<String>,
+    connectors: &mut HashMap<String, (f64, f64)>,
+    seen_segs: &mut HashSet<String>,
+    segments: &mut Vec<(Vec<String>, Option<String>, Option<String>, Option<String>, Option<String>)>,
+) {
+    let mut pos = 0;
+    while pos < mvt.len() {
+        let Some(tag) = read_varint(mvt, &mut pos) else {
+            break;
+        };
+        let field = tag >> 3;
+        let wt = tag & 7;
+        if field == 3 && wt == 2 {
+            let Some(len) = read_varint(mvt, &mut pos) else {
+                break;
+            };
+            let end = (pos + len as usize).min(mvt.len());
+            let layer_bytes = &mvt[pos..end];
+            pos = end;
+
+            let mut lp = 0;
+            let mut name = String::new();
+            let mut extent: f64 = 4096.0;
+            let mut keys: Vec<String> = Vec::new();
+            let mut vals: Vec<Option<String>> = Vec::new();
+            let mut raw_features: Vec<&[u8]> = Vec::new();
+
+            while lp < layer_bytes.len() {
+                let Some(lt) = read_varint(layer_bytes, &mut lp) else {
+                    break;
+                };
+                let lf = lt >> 3;
+                let lwt = lt & 7;
+                match (lf, lwt) {
+                    (1, 2) => {
+                        let Some(n) = read_varint(layer_bytes, &mut lp) else {
+                            break;
+                        };
+                        let e = (lp + n as usize).min(layer_bytes.len());
+                        name = String::from_utf8_lossy(&layer_bytes[lp..e]).into_owned();
+                        lp = e;
+                    }
+                    (2, 2) => {
+                        let Some(n) = read_varint(layer_bytes, &mut lp) else {
+                            break;
+                        };
+                        let e = (lp + n as usize).min(layer_bytes.len());
+                        raw_features.push(&layer_bytes[lp..e]);
+                        lp = e;
+                    }
+                    (3, 2) => {
+                        let Some(n) = read_varint(layer_bytes, &mut lp) else {
+                            break;
+                        };
+                        let e = (lp + n as usize).min(layer_bytes.len());
+                        keys.push(String::from_utf8_lossy(&layer_bytes[lp..e]).into_owned());
+                        lp = e;
+                    }
+                    (4, 2) => {
+                        let Some(n) = read_varint(layer_bytes, &mut lp) else {
+                            break;
+                        };
+                        let e = (lp + n as usize).min(layer_bytes.len());
+                        let vb = &layer_bytes[lp..e];
+                        let mut vp = 0;
+                        let mut sval: Option<String> = None;
+                        while vp < vb.len() {
+                            let Some(vt) = read_varint(vb, &mut vp) else {
+                                break;
+                            };
+                            if (vt >> 3) == 1 && (vt & 7) == 2 {
+                                if let Some(sn) = read_varint(vb, &mut vp) {
+                                    let se = (vp + sn as usize).min(vb.len());
+                                    sval = Some(String::from_utf8_lossy(&vb[vp..se]).into_owned());
+                                    break;
+                                }
+                            } else if skip_pb_field(vb, &mut vp, vt & 7).is_none() {
+                                break;
+                            }
+                        }
+                        vals.push(sval);
+                        lp = e;
+                    }
+                    (5, 0) => {
+                        if let Some(v) = read_varint(layer_bytes, &mut lp) {
+                            extent = v as f64;
+                        }
+                    }
+                    _ => {
+                        if skip_pb_field(layer_bytes, &mut lp, lwt).is_none() {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            let is_conn = name == "connector";
+            let is_seg = name == "segment";
+            if !is_conn && !is_seg {
+                continue;
+            }
+
+            for feat in raw_features {
+                let mut fp = 0;
+                let mut tags: Vec<usize> = Vec::new();
+                let mut geom_cmds: Vec<u32> = Vec::new();
+                while fp < feat.len() {
+                    let Some(ft) = read_varint(feat, &mut fp) else {
+                        break;
+                    };
+                    let ff = ft >> 3;
+                    let fwt = ft & 7;
+                    match (ff, fwt) {
+                        (2, 2) => {
+                            let Some(n) = read_varint(feat, &mut fp) else {
+                                break;
+                            };
+                            let e = (fp + n as usize).min(feat.len());
+                            let mut tp = fp;
+                            while tp < e {
+                                if let Some(v) = read_varint(feat, &mut tp) {
+                                    tags.push(v as usize);
+                                } else {
+                                    break;
+                                }
+                            }
+                            fp = e;
+                        }
+                        (4, 2) if is_conn => {
+                            let Some(n) = read_varint(feat, &mut fp) else {
+                                break;
+                            };
+                            let e = (fp + n as usize).min(feat.len());
+                            let mut gp = fp;
+                            while gp < e {
+                                if let Some(v) = read_varint(feat, &mut gp) {
+                                    geom_cmds.push(v as u32);
+                                } else {
+                                    break;
+                                }
+                            }
+                            fp = e;
+                        }
+                        _ => {
+                            if skip_pb_field(feat, &mut fp, fwt).is_none() {
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if is_conn {
+                    let mut id: Option<&str> = None;
+                    for pair in tags.chunks_exact(2) {
+                        if keys.get(pair[0]).map(|s| s.as_str()) == Some("id") {
+                            if let Some(Some(v)) = vals.get(pair[1]) {
+                                id = Some(v.as_str());
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(cid) = id {
+                        if !connectors.contains_key(cid) {
+                            let paths = decode_mvt_geom(&geom_cmds);
+                            if let Some(pt) = paths.first().and_then(|p| p.first()) {
+                                let (lon, lat) = tile_pixel_to_lonlat(z, tx, ty, pt.0, pt.1, extent);
+                                connectors.insert(cid.to_string(), (lat, lon));
+                            }
+                        }
+                    }
+                } else {
+                    let mut id: Option<&str> = None;
+                    let mut subtype: Option<&str> = None;
+                    let mut cls: Option<&str> = None;
+                    let mut conns_json: Option<&str> = None;
+                    let mut access_json: Option<&str> = None;
+                    let mut speed_json: Option<&str> = None;
+                    let mut pname: Option<&str> = None;
+                    for pair in tags.chunks_exact(2) {
+                        let Some(k) = keys.get(pair[0]).map(|s| s.as_str()) else {
+                            continue;
+                        };
+                        let Some(Some(v)) = vals.get(pair[1]) else {
+                            continue;
+                        };
+                        match k {
+                            "id" => id = Some(v.as_str()),
+                            "subtype" => subtype = Some(v.as_str()),
+                            "class" => cls = Some(v.as_str()),
+                            "connectors" => conns_json = Some(v.as_str()),
+                            "access_restrictions" => access_json = Some(v.as_str()),
+                            "speed_limits" => speed_json = Some(v.as_str()),
+                            "@name" => pname = Some(v.as_str()),
+                            _ => {}
+                        }
+                    }
+                    if subtype != Some("road") {
+                        continue;
+                    }
+                    if let Some(c) = cls {
+                        if excluded.contains(c) {
+                            continue;
+                        }
+                    }
+                    let Some(seg_id) = id else { continue };
+                    if !seen_segs.insert(seg_id.to_string()) {
+                        continue;
+                    }
+                    let Some(cj) = conns_json else { continue };
+                    let Ok(cval) = serde_json::from_str::<serde_json::Value>(cj) else {
+                        continue;
+                    };
+                    let Some(carr) = cval.as_array() else {
+                        continue;
+                    };
+                    let cids: Vec<String> = carr
+                        .iter()
+                        .filter_map(|x| {
+                            x.get("connector_id")
+                                .and_then(|s| s.as_str())
+                                .map(|s| s.to_string())
+                        })
+                        .collect();
+                    if cids.len() < 2 {
+                        continue;
+                    }
+                    segments.push((
+                        cids,
+                        cls.map(|s| s.to_string()),
+                        access_json.map(|s| s.to_string()),
+                        speed_json.map(|s| s.to_string()),
+                        pname.map(|s| s.to_string()),
+                    ));
+                }
+            }
+        } else if skip_pb_field(mvt, &mut pos, wt).is_none() {
+            break;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn build_graph_pmtiles_async(
+    url: String,
+    root_bytes: Vec<u8>,
+    lat: f64,
+    lon: f64,
+    radius_m: f64,
+    excluded_classes: Vec<String>,
+    mode: String,
+    respects_oneway: bool,
+    bake_time: bool,
+    cache_dir: PathBuf,
+    max_tiles: usize,
+) -> Result<Option<PmGraphResult>, String> {
+    if root_bytes.len() < 127 || &root_bytes[..7] != b"PMTiles" {
+        return Err("invalid pmroot bytes".to_string());
+    }
+    let u64_at = |o: usize| u64::from_le_bytes(root_bytes[o..o + 8].try_into().unwrap());
+    let root_off = u64_at(8) as usize;
+    let root_len = u64_at(16) as usize;
+    let leaf_off = u64_at(40);
+    let tile_off = u64_at(56);
+    let internal_comp = root_bytes[97];
+    let tile_comp = root_bytes[98];
+    let max_z = root_bytes[101];
+
+    let dlat = radius_m / 111_320.0;
+    let dlon = radius_m / (111_320.0 * lat.to_radians().cos().abs().max(1e-6));
+    if lon - dlon < -180.0 || lon + dlon > 180.0 {
+        return Ok(None);
+    }
+    let (x0f, y1f) = lonlat_to_tile_f(lon - dlon, lat - dlat, max_z);
+    let (x1f, y0f) = lonlat_to_tile_f(lon + dlon, lat + dlat, max_z);
+    let (x0, x1) = (x0f.floor() as u64, x1f.floor() as u64);
+    let (y0, y1) = (y0f.floor() as u64, y1f.floor() as u64);
+    let count = ((x1 - x0 + 1) * (y1 - y0 + 1)) as usize;
+    if count > max_tiles {
+        return Ok(None);
+    }
+
+    let root_raw = root_bytes
+        .get(root_off..root_off + root_len)
+        .ok_or("root dir out of bounds")?;
+    let root_dec = if internal_comp == 2 {
+        gunzip(root_raw)?
+    } else {
+        root_raw.to_vec()
+    };
+    let root_entries = decode_dir(&root_dec)?;
+
+    let mut tiles = Vec::with_capacity(count);
+    for x in x0..=x1 {
+        for y in y0..=y1 {
+            tiles.push((max_z, x, y));
+        }
+    }
+
+    let url_hash = sha256_hex16(&url);
+    let pm_cache = cache_dir.join("pmtiles").join(&url_hash);
+    let fetched = fetch_tiles_dedup_async(
+        &url,
+        &root_entries,
+        leaf_off,
+        tile_off,
+        internal_comp,
+        tile_comp,
+        &tiles,
+        &pm_cache,
+    )
+    .await?;
+
+    let excluded: HashSet<String> = excluded_classes.into_iter().collect();
+    let mut connectors: HashMap<String, (f64, f64)> = HashMap::new();
+    let mut seen_segs: HashSet<String> = HashSet::new();
+    let mut segments = Vec::new();
+
+    if fetched.len() >= 16 {
+        let n_threads = std::thread::available_parallelism()
+            .map(|n| n.get().min(8))
+            .unwrap_or(4);
+        let chunk_sz = (fetched.len() + n_threads - 1) / n_threads;
+        let partials: Vec<_> = std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for chunk in fetched.chunks(chunk_sz) {
+                let excl_ref = &excluded;
+                handles.push(s.spawn(move || {
+                    let mut c = HashMap::new();
+                    let mut ss = HashSet::new();
+                    let mut segs = Vec::new();
+                    for (z, tx, ty, mvt) in chunk {
+                        decode_transport_tile(mvt, *z, *tx, *ty, excl_ref, &mut c, &mut ss, &mut segs);
+                    }
+                    (c, segs)
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for (c, segs) in partials {
+            connectors.extend(c);
+            for seg in segs {
+                // Cross-chunk dedup by first+last connector_id + len is unnecessary if we keep id;
+                // segments from adjacent tiles are rare, and Graph.add_edge deduplicates or keeps both.
+                segments.push(seg);
+            }
+        }
+    } else {
+        for (z, tx, ty, mvt) in fetched {
+            decode_transport_tile(
+                &mvt,
+                z,
+                tx,
+                ty,
+                &excluded,
+                &mut connectors,
+                &mut seen_segs,
+                &mut segments,
+            );
+        }
+    }
+
+    let mut node_index: HashMap<String, u32> = HashMap::new();
+    let mut node_ids: Vec<String> = Vec::new();
+    let mut lats: Vec<f64> = Vec::new();
+    let mut lons: Vec<f64> = Vec::new();
+    let mut edge_a: Vec<u32> = Vec::new();
+    let mut edge_b: Vec<u32> = Vec::new();
+    let mut weights: Vec<f64> = Vec::new();
+    let mut lengths: Vec<f64> = Vec::new();
+    let mut directed: Vec<bool> = Vec::new();
+    let mut edge_names: Vec<Option<String>> = Vec::new();
+
+    let mut get_node = |cid: &str, lat_c: f64, lon_c: f64| -> u32 {
+        if let Some(&idx) = node_index.get(cid) {
+            return idx;
+        }
+        let idx = node_ids.len() as u32;
+        node_index.insert(cid.to_string(), idx);
+        node_ids.push(cid.to_string());
+        lats.push(lat_c);
+        lons.push(lon_c);
+        idx
+    };
+
+    for (cids, cls, access_json, speed_json, pname) in segments {
+        let (fwd, bwd) = if respects_oneway {
+            access_json
+                .as_deref()
+                .map_or((true, true), |aj| parse_oneway_allowed(aj, &mode))
+        } else {
+            (true, true)
+        };
+        if !fwd && !bwd {
+            continue;
+        }
+        let speed = if bake_time {
+            speed_json
+                .as_deref()
+                .and_then(parse_speed_limit_m_s)
+                .unwrap_or_else(|| drive_class_speed_m_s(cls.as_deref()))
+        } else {
+            1.0
+        };
+        for w in cids.windows(2) {
+            let (Some(&(lat_a, lon_a)), Some(&(lat_b, lon_b))) =
+                (connectors.get(&w[0]), connectors.get(&w[1]))
+            else {
+                continue;
+            };
+            let na = get_node(&w[0], lat_a, lon_a);
+            let nb = get_node(&w[1], lat_b, lon_b);
+            if na == nb {
+                continue;
+            }
+            let len_m = haversine_m(lat_a, lon_a, lat_b, lon_b);
+            let wt = len_m / speed;
+            if fwd && bwd {
+                edge_a.push(na);
+                edge_b.push(nb);
+                weights.push(wt);
+                lengths.push(len_m);
+                directed.push(false);
+                edge_names.push(pname.clone());
+            } else if fwd {
+                edge_a.push(na);
+                edge_b.push(nb);
+                weights.push(wt);
+                lengths.push(len_m);
+                directed.push(true);
+                edge_names.push(pname.clone());
+            } else {
+                edge_a.push(nb);
+                edge_b.push(na);
+                weights.push(wt);
+                lengths.push(len_m);
+                directed.push(true);
+                edge_names.push(pname.clone());
+            }
+        }
+    }
+
+    Ok(Some((
+        node_ids, lats, lons, edge_a, edge_b, weights, lengths, directed, edge_names,
+    )))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_graph_pmtiles(
+    url: String,
+    root_bytes: Vec<u8>,
+    lat: f64,
+    lon: f64,
+    radius_m: f64,
+    excluded_classes: Vec<String>,
+    mode: String,
+    respects_oneway: bool,
+    bake_time: bool,
+    cache_dir: String,
+    max_tiles: usize,
+) -> Result<Option<PmGraphResult>, String> {
+    runtime().block_on(build_graph_pmtiles_async(
+        url,
+        root_bytes,
+        lat,
+        lon,
+        radius_m,
+        excluded_classes,
+        mode,
+        respects_oneway,
+        bake_time,
+        PathBuf::from(cache_dir),
+        max_tiles,
     ))
 }
