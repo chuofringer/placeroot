@@ -677,6 +677,7 @@ fn dijkstra(
 /// cached). Releases the GIL during network and disk I/O.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (urls, xmin, ymin, xmax, ymax, cache_dir, max_rg_bytes, columns=None))]
 fn fetch_sparse_parquet_slices(
     py: Python<'_>,
     urls: Vec<String>,
@@ -686,9 +687,19 @@ fn fetch_sparse_parquet_slices(
     ymax: f64,
     cache_dir: String,
     max_rg_bytes: u64,
+    columns: Option<Vec<String>>,
 ) -> PyResult<Option<Vec<String>>> {
     py.detach(move || {
-        s3_fast::fetch_sparse_parquet_slices(urls, xmin, ymin, xmax, ymax, cache_dir, max_rg_bytes)
+        s3_fast::fetch_sparse_parquet_slices(
+            urls,
+            xmin,
+            ymin,
+            xmax,
+            ymax,
+            cache_dir,
+            max_rg_bytes,
+            columns,
+        )
     })
     .map_err(PyRuntimeError::new_err)
 }

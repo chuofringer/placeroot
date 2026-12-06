@@ -20,14 +20,88 @@ from placeroot import db, manifest, native
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_MAX_RG_MB = 12
+DEFAULT_MAX_RG_MB = 24
 
-# Themes where downloading whole intersecting row groups via HTTP/2 beats
-# DuckDB's per-column S3 scan (compact rows, 1-2 intersecting RGs, 1-6 MB).
-# Giant-polygon themes (divisions: up to 78 MB/RG, base/land_use) and dense
-# road corridors (transportation: up to 50 MB) stay on DuckDB's column-pruned
-# path unless PLACEROOT_FAST_S3_ALL=1 is set.
-_DEFAULT_THEMES = frozenset({"places", "buildings", "addresses"})
+# Per-theme top-level columns that PlaceRoot's queries actually read. Passing
+# these to Rust lets s3_fast fetch ONLY those column chunks (leaving unused
+# columns like places.geometry, version, or base metadata as 0-byte sparse
+# holes — cutting wire traffic by 50-80%).
+_THEME_COLUMNS: dict[str, list[str]] = {
+    "places": [
+        "id",
+        "names",
+        "taxonomy",
+        "basic_category",
+        "operating_status",
+        "confidence",
+        "bbox",
+        "brand",
+        "addresses",
+        "websites",
+        "phones",
+        "socials",
+        "sources",
+    ],
+    "buildings": [
+        "id",
+        "names",
+        "class",
+        "subtype",
+        "height",
+        "num_floors",
+        "has_parts",
+        "is_underground",
+        "bbox",
+        "geometry",
+    ],
+    "addresses": [
+        "id",
+        "country",
+        "postcode",
+        "street",
+        "number",
+        "unit",
+        "address_levels",
+        "bbox",
+    ],
+    "base_land_use": ["id", "names", "class", "subtype", "sources", "bbox", "geometry"],
+    "base_land": ["id", "names", "class", "subtype", "sources", "bbox", "geometry"],
+    "base_water": [
+        "id",
+        "names",
+        "class",
+        "subtype",
+        "is_salt",
+        "is_intermittent",
+        "bbox",
+        "geometry",
+    ],
+    "transportation": [
+        "id",
+        "subtype",
+        "class",
+        "connectors",
+        "speed_limits",
+        "access_restrictions",
+        "names",
+        "geometry",
+        "bbox",
+    ],
+}
+
+# Themes enabled by default (column-pruned HTTP/2 coalescing beats DuckDB's
+# per-column S3 scan on compact and medium themes; divisions stays on DuckDB
+# because country polygons can exceed 70 MB per row group).
+_DEFAULT_THEMES = frozenset(
+    {
+        "places",
+        "buildings",
+        "addresses",
+        "base_land_use",
+        "base_land",
+        "base_water",
+    }
+)
 
 
 def enabled() -> bool:
@@ -64,9 +138,10 @@ def sparse_source_sql(
     if theme not in _DEFAULT_THEMES and not _all_themes_enabled():
         return None
     urls = manifest.pruned_urls(upstream_glob, bbox)
-    if not urls or len(urls) > 2:
+    if not urls or len(urls) > 4:
         return None
     xmin, ymin, xmax, ymax = (float(v) for v in bbox)
+    cols = _THEME_COLUMNS.get(theme)
     try:
         paths = native.fetch_sparse_parquet_slices(
             urls,
@@ -76,6 +151,7 @@ def sparse_source_sql(
             ymax,
             cache_dir,
             _max_rg_bytes(),
+            cols,
         )
     except Exception as e:  # noqa: BLE001 - strictly best-effort optimization
         logger.debug("fast_s3 fallback for %s: %s", upstream_glob, e)

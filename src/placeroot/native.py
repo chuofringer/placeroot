@@ -42,10 +42,11 @@ def fetch_sparse_parquet_slices(
     ymax: float,
     cache_dir: str,
     max_rg_bytes: int,
+    columns: list[str] | None = None,
 ) -> list[str] | None:
     """Fetch intersecting Parquet row groups via HTTP/2 into sparse local files."""
     if _impl is None or not hasattr(_impl, "fetch_sparse_parquet_slices"):
         return None
     return _impl.fetch_sparse_parquet_slices(
-        urls, xmin, ymin, xmax, ymax, cache_dir, max_rg_bytes
+        urls, xmin, ymin, xmax, ymax, cache_dir, max_rg_bytes, columns
     )

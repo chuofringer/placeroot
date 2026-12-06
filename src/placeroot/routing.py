@@ -2923,12 +2923,24 @@ def isochrone(
     max_seconds = minutes * 60
     const_speed = speed_m_s if speed_m_s is not None else config["default_speed_m_s"]
     buffer_speed = const_speed if const_speed is not None else DRIVE_FASTEST_CLASS_SPEED_M_S
-    auto_radius = min(max_seconds * buffer_speed * RADIUS_BUFFER, max_radius_m)
+    # For drive with default variable speeds, DRIVE_FASTEST_CLASS_SPEED_M_S
+    # (motorway pace, 27 m/s) is already a strict straight-line upper bound;
+    # padding it again with RADIUS_BUFFER + GRAPH_CACHE_MARGIN over-fetches
+    # 2.6x more area and frequently hits MAX_GRAPH_SEGMENTS in urban cores.
+    radius_factor = 1.0 if const_speed is None else RADIUS_BUFFER
+    auto_radius = min(max_seconds * buffer_speed * radius_factor, max_radius_m)
     extraction_radius = radius_m if radius_m is not None else auto_radius
     if extraction_radius > max_radius_m:
         raise RadiusTooLarge(extraction_radius, max_radius_m)
 
-    graph = _get_or_build_graph(lat, lon, extraction_radius, mode, speed_m_s)
+    graph = _get_or_build_graph(
+        lat,
+        lon,
+        extraction_radius,
+        mode,
+        speed_m_s,
+        pad=extraction_radius <= 10_000.0,
+    )
     if graph.node_count() == 0:
         raise NoGraphNearby(lat, lon, extraction_radius, mode=mode)
 

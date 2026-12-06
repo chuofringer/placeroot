@@ -449,6 +449,30 @@ def _places_source(
     which land under land_use.py's existing "base_<type>" cache keys.
     """
     upstream = _upstream_glob(theme)
+    want_rec = (
+        theme == THEME
+        and bbox is not None
+        and recreation.enabled()
+        and (recreation_types is None or len(recreation_types) > 0)
+    )
+    if want_rec:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_places = pool.submit(cache.source_sql, theme, upstream, bbox)
+            f_rec = pool.submit(
+                recreation.union_branches, bbox, True, recreation_types
+            )
+            try:
+                source = f_places.result()
+            except duckdb.Error as e:
+                raise UpstreamUnavailable(str(e)) from e
+            branches = f_rec.result()
+        if not branches:
+            return source, False
+        places_branch = f"SELECT *, FALSE AS {recreation.MARKER_COLUMN} FROM {source}"
+        return f"({' UNION ALL BY NAME '.join([places_branch, *branches])})", True
+
     try:
         source = cache.source_sql(theme, upstream, bbox)
     except duckdb.Error as e:

@@ -19,9 +19,9 @@ use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::runtime::Runtime;
 
-const SUFFIX_FETCH_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB: covers footer + 8-byte trailer in 1 RTT
-const COALESCE_GAP_BYTES: u64 = 128 * 1024; // merge row groups within 128 KiB
-const HEDGE_DELAY_MS: u64 = 2_500; // launch hedged retry if an S3 GET stalls > 2.5s
+const SUFFIX_FETCH_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB: covers all Overture footers (520-1950 KiB) in 1 RTT
+const COALESCE_GAP_BYTES: u64 = 128 * 1024; // merge column chunks / row groups within 128 KiB
+const HEDGE_DELAY_MS: u64 = 2_000; // launch hedged retry if an S3 GET stalls > 2s
 const REQUEST_TIMEOUT_S: u64 = 20;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -201,12 +201,15 @@ fn stat_max_f64(stats: &Statistics) -> Option<f64> {
 }
 
 /// Inspect Parquet metadata and return (matching_rg_ids, coalesced_byte_ranges).
+/// When `columns` is Some, only column chunks whose top-level column name is in
+/// `columns` are fetched (unused columns remain 0-byte sparse holes).
 fn intersecting_rg_ranges(
     footer_all: &[u8],
     xmin: f64,
     ymin: f64,
     xmax: f64,
     ymax: f64,
+    columns: Option<&[String]>,
 ) -> Result<(Vec<usize>, Vec<(u64, u64)>), String> {
     if footer_all.len() < 8 {
         return Err("footer too short".to_string());
@@ -222,6 +225,7 @@ fn intersecting_rg_ranges(
         let (mut rxmin, mut rymin, mut rxmax, mut rymax) = (None, None, None, None);
         let mut rg_start = u64::MAX;
         let mut rg_end = 0u64;
+        let mut col_ranges: Vec<(u64, u64)> = Vec::new();
 
         for col in rg.columns() {
             let parts = col.column_path().parts();
@@ -242,11 +246,19 @@ fn intersecting_rg_ranges(
                 _ => data_off,
             };
             let end = start + col.compressed_size() as u64;
-            if start < rg_start {
-                rg_start = start;
-            }
-            if end > rg_end {
-                rg_end = end;
+            if let Some(wanted) = columns {
+                if let Some(top) = parts.first() {
+                    if wanted.iter().any(|w| w == top) && start < end {
+                        col_ranges.push((start, end));
+                    }
+                }
+            } else {
+                if start < rg_start {
+                    rg_start = start;
+                }
+                if end > rg_end {
+                    rg_end = end;
+                }
             }
         }
 
@@ -258,13 +270,20 @@ fn intersecting_rg_ranges(
             _ => true,
         };
 
-        if intersects && rg_start < rg_end {
-            matching_rgs.push(rg_idx);
-            raw_ranges.push((rg_start, rg_end));
+        if intersects {
+            if columns.is_some() {
+                if !col_ranges.is_empty() {
+                    matching_rgs.push(rg_idx);
+                    raw_ranges.extend(col_ranges);
+                }
+            } else if rg_start < rg_end {
+                matching_rgs.push(rg_idx);
+                raw_ranges.push((rg_start, rg_end));
+            }
         }
     }
 
-    // Coalesce adjacent/overlapping row-group ranges within COALESCE_GAP_BYTES
+    // Coalesce adjacent/overlapping ranges within COALESCE_GAP_BYTES
     raw_ranges.sort_unstable();
     let mut coalesced: Vec<(u64, u64)> = Vec::new();
     for (s, e) in raw_ranges {
@@ -290,6 +309,7 @@ struct FilePlan {
     ranges: Vec<(u64, u64)>,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn fetch_sparse_slices_async(
     urls: Vec<String>,
     xmin: f64,
@@ -298,6 +318,7 @@ async fn fetch_sparse_slices_async(
     ymax: f64,
     cache_dir: PathBuf,
     max_rg_bytes: u64,
+    columns: Option<Vec<String>>,
 ) -> Result<Option<Vec<String>>, String> {
     let client = client();
     let footers_dir = cache_dir.join("footers");
@@ -324,13 +345,23 @@ async fn fetch_sparse_slices_async(
         }));
     }
 
+    let cols_sig = match &columns {
+        Some(cols) => {
+            let mut sorted = cols.clone();
+            sorted.sort();
+            sha256_hex16(&sorted.join(","))
+        }
+        None => "all".to_string(),
+    };
+
     let mut plans: Vec<FilePlan> = Vec::new();
     let mut total_fetch_bytes: u64 = 0;
 
     for t in footer_tasks {
         let (https_url, file_hash, res) = t.await.map_err(|e| format!("join error: {e}"))?;
         let (file_size, footer_all) = res?;
-        let (rg_ids, ranges) = intersecting_rg_ranges(&footer_all, xmin, ymin, xmax, ymax)?;
+        let (rg_ids, ranges) =
+            intersecting_rg_ranges(&footer_all, xmin, ymin, xmax, ymax, columns.as_deref())?;
         if rg_ids.is_empty() {
             continue;
         }
@@ -339,7 +370,7 @@ async fn fetch_sparse_slices_async(
             .map(|id| id.to_string())
             .collect::<Vec<_>>()
             .join("_");
-        let slice_key = sha256_hex16(&rg_key);
+        let slice_key = sha256_hex16(&format!("{rg_key}:{cols_sig}"));
         let slice_path = slices_dir.join(format!("{file_hash}_{slice_key}.parquet"));
         if !slice_path.exists() {
             for (s, e) in &ranges {
@@ -432,6 +463,7 @@ async fn fetch_sparse_slices_async(
     Ok(Some(out_paths))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn fetch_sparse_parquet_slices(
     urls: Vec<String>,
     xmin: f64,
@@ -440,6 +472,7 @@ pub fn fetch_sparse_parquet_slices(
     ymax: f64,
     cache_dir: String,
     max_rg_bytes: u64,
+    columns: Option<Vec<String>>,
 ) -> Result<Option<Vec<String>>, String> {
     runtime().block_on(fetch_sparse_slices_async(
         urls,
@@ -449,5 +482,6 @@ pub fn fetch_sparse_parquet_slices(
         ymax,
         PathBuf::from(cache_dir),
         max_rg_bytes,
+        columns,
     ))
 }
