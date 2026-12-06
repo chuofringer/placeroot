@@ -50,3 +50,21 @@ def fetch_sparse_parquet_slices(
     return _impl.fetch_sparse_parquet_slices(
         urls, xmin, ymin, xmax, ymax, cache_dir, max_rg_bytes, columns
     )
+
+
+def pmtiles_query(
+    url: str,
+    root_bytes: bytes,
+    layers: list[str],
+    lat: float,
+    lon: float,
+    radius_m: float,
+    point_in_poly_only: bool,
+    cache_dir: str,
+) -> list[tuple] | None:
+    """Query Overture PMTiles v3 over HTTP/2 using bundled root bytes."""
+    if _impl is None or not hasattr(_impl, "pmtiles_query"):
+        return None
+    return _impl.pmtiles_query(
+        url, root_bytes, layers, lat, lon, radius_m, point_in_poly_only, cache_dir
+    )

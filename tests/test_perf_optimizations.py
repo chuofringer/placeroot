@@ -100,3 +100,39 @@ def test_fast_s3_respects_env_disable_and_non_public_glob(monkeypatch, tmp_path)
         )
         is None
     )
+
+
+def test_pmtiles_gating_and_helpers(monkeypatch, tmp_path):
+    from placeroot import overture, pmtiles
+
+    # Env disable
+    monkeypatch.setenv("PLACEROOT_PMTILES", "0")
+    assert pmtiles.enabled() is False
+    assert pmtiles.query("places", ["place"], 35.6595, 139.7004, 500.0) is None
+
+    # Pinned local fixture disables PMTiles cleanly
+    monkeypatch.setenv("PLACEROOT_PMTILES", "1")
+    overture.set_data_path(str(tmp_path / "places.parquet"), theme="places")
+    try:
+        assert pmtiles.query("places", ["place"], 35.6595, 139.7004, 500.0, type_="place") is None
+    finally:
+        overture.set_data_path(None, theme="places")
+
+    # Custom upstream base disables PMTiles cleanly
+    monkeypatch.setenv("PLACEROOT_UPSTREAM_BASE", "https://example.invalid/mirror")
+    assert pmtiles.query("places", ["place"], 35.6595, 139.7004, 500.0, type_="place") is None
+    monkeypatch.delenv("PLACEROOT_UPSTREAM_BASE")
+
+    # Property helpers
+    assert pmtiles.parse_json_prop('{"primary": "cafe"}') == {"primary": "cafe"}
+    assert pmtiles.parse_json_prop("not-json") is None
+    assert pmtiles.parse_json_prop(None) is None
+    assert pmtiles.primary_name({"@name": "Blue Bottle"}) == "Blue Bottle"
+    assert pmtiles.primary_name({"names": '{"primary": "Sightglass"}'}) == "Sightglass"
+    assert pmtiles.primary_name({}) is None
+
+    # Bundled PMTiles root directories exist for the active release
+    for theme in ("places", "buildings", "base", "divisions"):
+        root = pmtiles._load_root("2026-11-18.0", theme)
+        assert root is not None and root[:7] == b"PMTiles"
+

@@ -17,11 +17,12 @@
 //! The Python side (src/placeroot/native.py) is the only importer. Nothing
 //! here reads the environment or touches global state.
 
+mod pmtiles;
 mod s3_fast;
 
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyAnyMethods, PyBytes, PyBytesMethods};
+use pyo3::types::{PyAnyMethods, PyBytes, PyBytesMethods, PyDict};
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap};
 
@@ -704,11 +705,60 @@ fn fetch_sparse_parquet_slices(
     .map_err(PyRuntimeError::new_err)
 }
 
+/// Query Overture PMTiles v3 over HTTP/2 using bundled root bytes, returning
+/// decoded MVT features as `(layer, lat, lon, distance_m, area_m2, props_dict)`.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn pmtiles_query(
+    py: Python<'_>,
+    url: String,
+    root_bytes: Vec<u8>,
+    layers: Vec<String>,
+    lat: f64,
+    lon: f64,
+    radius_m: f64,
+    point_in_poly_only: bool,
+    cache_dir: String,
+) -> PyResult<Option<Vec<(String, f64, f64, f64, f64, Py<PyDict>)>>> {
+    let feats_opt = py
+        .detach(move || {
+            pmtiles::query_pmtiles(
+                url,
+                root_bytes,
+                layers,
+                lat,
+                lon,
+                radius_m,
+                point_in_poly_only,
+                cache_dir,
+            )
+        })
+        .map_err(PyRuntimeError::new_err)?;
+    let Some(feats) = feats_opt else {
+        return Ok(None);
+    };
+    let mut out = Vec::with_capacity(feats.len());
+    for f in feats {
+        let dict = PyDict::new(py);
+        for (k, v) in f.props {
+            match v {
+                pmtiles::PropVal::Str(s) => dict.set_item(k, s)?,
+                pmtiles::PropVal::Float(x) => dict.set_item(k, x)?,
+                pmtiles::PropVal::Int(i) => dict.set_item(k, i)?,
+                pmtiles::PropVal::Bool(b) => dict.set_item(k, b)?,
+            }
+        }
+        out.push((f.layer, f.lat, f.lon, f.distance_m, f.area_m2, dict.unbind()));
+    }
+    Ok(Some(out))
+}
+
 #[pymodule]
 fn placeroot_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(build_graph_arrays, m)?)?;
     m.add_function(wrap_pyfunction!(dijkstra, m)?)?;
     m.add_function(wrap_pyfunction!(fetch_sparse_parquet_slices, m)?)?;
+    m.add_function(wrap_pyfunction!(pmtiles_query, m)?)?;
     m.add_class::<Csr>()?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())

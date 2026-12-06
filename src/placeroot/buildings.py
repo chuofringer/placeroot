@@ -245,6 +245,52 @@ def summarize_buildings(
     measure/locate footprints at all), or UpstreamUnavailable if the remote
     scan (or the one-time spatial extension load) fails.
     """
+    from placeroot import pmtiles
+
+    eff_radius = geo.clamp_radius_m(radius_m)
+    pm_feats = pmtiles.query(THEME, ["building"], lat, lon, eff_radius, type_=TYPE_)
+    if pm_feats is not None:
+        n = len(pm_feats)
+        areas_m2 = [f[4] for f in pm_feats if f[4] is not None and f[4] > 0]
+        heights = [
+            float(h)
+            for f in pm_feats
+            if (h := f[5].get("height")) is not None and isinstance(h, (int, float))
+        ]
+        floors = [
+            float(fl)
+            for f in pm_feats
+            if (fl := f[5].get("num_floors")) is not None and isinstance(fl, (int, float))
+        ]
+        subtype_counts = Counter(
+            s for f in pm_feats if (s := f[5].get("subtype")) is not None
+        )
+        class_counts = Counter(
+            c for f in pm_feats if (c := f[5].get("class")) is not None
+        )
+        result = {
+            "center": {"lat": lat, "lon": lon},
+            "radius_m": eff_radius,
+            "count": n,
+            "total_footprint_area_m2": round(sum(areas_m2), 1),
+            "mean_footprint_area_m2": round(sum(areas_m2) / len(areas_m2), 1) if areas_m2 else 0.0,
+            "height_known_pct": round(100.0 * len(heights) / n, 1) if n else 0.0,
+            "num_floors_known_pct": round(100.0 * len(floors) / n, 1) if n else 0.0,
+            "top_subtypes": [
+                {"subtype": s, "count": cnt}
+                for s, cnt in subtype_counts.most_common(TOP_N_BREAKDOWN)
+            ],
+            "uncategorized_subtype_count": n - sum(subtype_counts.values()),
+            "top_classes": [
+                {"class": c, "count": cnt} for c, cnt in class_counts.most_common(TOP_N_BREAKDOWN)
+            ],
+        }
+        if heights:
+            result["mean_height_m"] = round(sum(heights) / len(heights), 1)
+        if floors:
+            result["mean_num_floors"] = round(sum(floors) / len(floors), 1)
+        return result
+
     _ensure_spatial()
     upstream = _upstream_glob()
     missing = set(_check_schema(upstream))
@@ -345,10 +391,38 @@ def buildings_at(
     height, num_floors, id) missing from the dataset come back as None in
     their field — see degraded_fields().
     """
-    _ensure_spatial()
     # int() before the SQL LIMIT interpolation — defense in depth for any
     # direct (non-MCP) caller; the MCP layer already validates the type.
     limit = max(0, min(int(limit), MAX_ROWS))
+    if not include_geometry:
+        from placeroot import pmtiles
+
+        eff_radius = geo.clamp_radius_m(radius_m)
+        pm_feats = pmtiles.query(THEME, ["building"], lat, lon, eff_radius, type_=TYPE_)
+        if pm_feats is not None:
+            pm_feats.sort(key=lambda f: f[3])
+            results = []
+            for _layer, _lat, _lon, dist_m, area_m2, props in pm_feats[:limit]:
+                height = props.get("height")
+                num_floors = props.get("num_floors")
+                results.append(
+                    {
+                        "id": props.get("id"),
+                        "subtype": props.get("subtype"),
+                        "class": props.get("class"),
+                        "footprint_area_m2": (
+                            round(area_m2, 1) if area_m2 and area_m2 > 0 else None
+                        ),
+                        "height_m": height if isinstance(height, (int, float)) else None,
+                        "num_floors": (
+                            num_floors if isinstance(num_floors, (int, float)) else None
+                        ),
+                        "distance_m": round(dist_m, 1),
+                    }
+                )
+            return results
+
+    _ensure_spatial()
     upstream = _upstream_glob()
     missing = set(_check_schema(upstream))
     bbox_filter, params = _bbox_filter(lat, lon, radius_m)

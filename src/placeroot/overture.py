@@ -1162,6 +1162,300 @@ def _place_select_exprs(missing: set[str]) -> dict[str, str]:
     }
 
 
+_PMTILES_MAX_RADIUS_M = 2500.0
+
+
+def _haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    dlat = math.radians(lat2 - lat1)
+    dlon = math.radians(lon2 - lon1)
+    a = (
+        math.sin(dlat * 0.5) ** 2
+        + math.cos(math.radians(lat1)) * math.cos(math.radians(lat2)) * math.sin(dlon * 0.5) ** 2
+    )
+    return 2.0 * 6_371_000.0 * math.asin(math.sqrt(min(1.0, a)))
+
+
+def _pmtiles_fetch_places_and_rec(
+    lat: float,
+    lon: float,
+    radius_m: float,
+    rec_types: tuple[str, ...] | list[str] | None,
+) -> tuple[list, list] | None:
+    """Fetch places (+ active recreation base layers in parallel) via PMTiles, or None."""
+    if radius_m > _PMTILES_MAX_RADIUS_M:
+        return None
+    from placeroot import pmtiles
+
+    if not pmtiles.enabled():
+        return None
+    want_rec = recreation.enabled() and (rec_types is None or len(rec_types) > 0)
+    rec_layers = (
+        list(recreation.SOURCES.keys()) if rec_types is None else list(rec_types)
+    )
+    if want_rec and any(dataset_is_pinned("base", t) for t in rec_layers):
+        return None
+    if want_rec and rec_layers:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_places = pool.submit(
+                pmtiles.query, "places", ["place"], lat, lon, radius_m, type_="place"
+            )
+            f_base = pool.submit(
+                pmtiles.query, "base", rec_layers, lat, lon, radius_m, type_=rec_layers[0]
+            )
+            places_feats = f_places.result()
+            base_feats = f_base.result()
+        if places_feats is None or base_feats is None:
+            return None
+        return places_feats, base_feats
+    places_feats = pmtiles.query("places", ["place"], lat, lon, radius_m, type_="place")
+    if places_feats is None:
+        return None
+    return places_feats, []
+
+
+def _pmtiles_rec_matches_places_nearby(
+    rlat: float, rlon: float, rcat: str, places_by_cat: dict[str, list[tuple[float, float]]]
+) -> bool:
+    """True iff a places row of the same category sits within recreation.DEDUP_RADIUS_M."""
+    pts = places_by_cat.get(rcat)
+    if not pts:
+        return False
+    deg_tol = recreation.DEDUP_RADIUS_M / 111_000.0 + 0.0005
+    for plat, plon in pts:
+        if abs(plat - rlat) <= deg_tol and abs(plon - rlon) <= deg_tol * 2.0:
+            if _haversine_m(rlat, rlon, plat, plon) <= recreation.DEDUP_RADIUS_M:
+                return True
+    return False
+
+
+def _pmtiles_find_places(
+    lat: float,
+    lon: float,
+    radius_m: float,
+    *,
+    category: str | None,
+    categories: list[str] | None,
+    name: str | None,
+    min_confidence: float | None,
+    operating_status: str | None,
+    brand: str | None,
+    has_website: bool | None,
+    has_phone: bool | None,
+    limit: int,
+    offset: int,
+    allow_name_fallback: bool,
+    rec_types: tuple[str, ...],
+) -> list[dict] | None:
+    """Fast PMTiles execution of find_places; returns None to fall back to DuckDB."""
+    # Validate arguments identically to DuckDB path before any I/O.
+    if min_confidence is not None and not 0.0 <= min_confidence <= 1.0:
+        raise ValueError("min_confidence must be between 0.0 and 1.0")
+    os_raw_values = (
+        set(_resolve_operating_status(operating_status))
+        if operating_status is not None
+        else None
+    )
+
+    eff_radius = geo.clamp_radius_m(radius_m)
+    fetched = _pmtiles_fetch_places_and_rec(lat, lon, eff_radius, rec_types)
+    if fetched is None:
+        return None
+    places_feats, base_feats = fetched
+
+    from placeroot import pmtiles
+
+    cat_slugs = [s for s in (categories or []) if s]
+    if not cat_slugs and category:
+        cat_slugs = [category]
+    cat_needles = [(s.lower(), s) for s in cat_slugs]
+    name_needle = name.lower() if name else None
+    brand_needle = brand.lower() if brand else None
+
+    def _matches_cat(basic_cat: str | None, primary_cat: str | None, alts: list | None) -> bool:
+        if not cat_needles:
+            return True
+        bc_l = basic_cat.lower() if basic_cat else ""
+        pc_l = primary_cat.lower() if primary_cat else ""
+        for needle_l, exact in cat_needles:
+            if (needle_l in bc_l) or (needle_l in pc_l) or (alts and exact in alts):
+                return True
+        return False
+
+    places_rows: list[dict] = []
+    places_by_cat: dict[str, list[tuple[float, float]]] = {}
+    need_rec_dedup = bool(base_feats)
+
+    for _layer, feat_lat, feat_lon, dist_m, _area, props in places_feats:
+        basic_cat = props.get("basic_category")
+        if need_rec_dedup and basic_cat in recreation.CATEGORIES:
+            places_by_cat.setdefault(basic_cat, []).append((feat_lat, feat_lon))
+
+        pname = pmtiles.primary_name(props)
+        if not pname:
+            continue
+        if name_needle and name_needle not in pname.lower():
+            continue
+
+        conf = props.get("confidence")
+        if min_confidence is not None:
+            if not isinstance(conf, (int, float)) or conf < min_confidence:
+                continue
+
+        raw_status = props.get("operating_status")
+        if os_raw_values is not None and raw_status not in os_raw_values:
+            continue
+
+        raw_web = props.get("websites")
+        has_web = isinstance(raw_web, str) and len(raw_web) > 2
+        if has_website is not None and has_web != has_website:
+            continue
+
+        raw_ph = props.get("phones")
+        has_ph = isinstance(raw_ph, str) and len(raw_ph) > 2
+        if has_phone is not None and has_ph != has_phone:
+            continue
+
+        tax = pmtiles.parse_json_prop(props.get("taxonomy"))
+        primary_cat = tax.get("primary") if isinstance(tax, dict) else None
+        alts = tax.get("alternates") if isinstance(tax, dict) else None
+        if not _matches_cat(basic_cat, primary_cat, alts):
+            continue
+
+        brand_name = None
+        raw_brand = props.get("brand")
+        if isinstance(raw_brand, str) and "primary" in raw_brand:
+            bobj = pmtiles.parse_json_prop(raw_brand)
+            if isinstance(bobj, dict):
+                bnames = bobj.get("names")
+                if isinstance(bnames, dict):
+                    bp = bnames.get("primary")
+                    if isinstance(bp, str) and bp:
+                        brand_name = bp
+        if brand_needle and (not brand_name or brand_needle not in brand_name.lower()):
+            continue
+
+        places_rows.append(
+            {
+                "id": props.get("id"),
+                "name": pname,
+                "category": primary_cat,
+                "basic_category": basic_cat,
+                "operating_status": raw_status,
+                "confidence": round(float(conf), 2) if isinstance(conf, (int, float)) else None,
+                "brand": brand_name,
+                "has_website": has_web,
+                "has_phone": has_ph,
+                "lat": round(feat_lat, 6),
+                "lon": round(feat_lon, 6),
+                "distance_m": round(dist_m, 0),
+            }
+        )
+
+    # Append recreation base features (skip if attribute filters exclude them,
+    # matching recreation.matching_types()).
+    if (
+        base_feats
+        and min_confidence is None
+        and os_raw_values is None
+        and brand_needle is None
+        and has_website is not True
+        and has_phone is not True
+    ):
+        for layer, feat_lat, feat_lon, dist_m, _area, props in base_feats:
+            cls_map = recreation.SOURCES.get(layer)
+            if not cls_map:
+                continue
+            slug = cls_map.get(props.get("class"))
+            if not slug:
+                continue
+            if not _matches_cat(slug, slug, None):
+                continue
+            rname = pmtiles.primary_name(props)
+            if name_needle and (not rname or name_needle not in rname.lower()):
+                continue
+            if _pmtiles_rec_matches_places_nearby(feat_lat, feat_lon, slug, places_by_cat):
+                continue
+            places_rows.append(
+                {
+                    "id": props.get("id"),
+                    "name": rname,
+                    "category": slug,
+                    "basic_category": slug,
+                    "operating_status": None,
+                    "confidence": None,
+                    "brand": None,
+                    "has_website": False,
+                    "has_phone": False,
+                    "lat": round(feat_lat, 6),
+                    "lon": round(feat_lon, 6),
+                    "distance_m": round(dist_m, 0),
+                }
+            )
+
+    if not places_rows and name and allow_name_fallback and offset == 0:
+        # Let DuckDB run tier-2 (names.common) and tier-3 (jaro_winkler) fallback.
+        return None
+
+    places_rows.sort(key=lambda r: (r["distance_m"], r["id"] or ""))
+    page = places_rows[offset : offset + limit]
+    for d in page:
+        _annotate_place(d)
+    return page
+
+
+def _pmtiles_summarize_area(lat: float, lon: float, radius_m: float) -> dict | None:
+    """Fast PMTiles execution of summarize_area; returns None to fall back to DuckDB."""
+    eff_radius = geo.clamp_radius_m(radius_m)
+    fetched = _pmtiles_fetch_places_and_rec(lat, lon, eff_radius, None)
+    if fetched is None:
+        return None
+    places_feats, base_feats = fetched
+
+    from collections import Counter
+
+    counts: Counter[str] = Counter()
+    uncategorized = 0
+    total = 0
+    places_by_cat: dict[str, list[tuple[float, float]]] = {}
+    need_rec_dedup = bool(base_feats)
+
+    for _layer, feat_lat, feat_lon, _dist_m, _area, props in places_feats:
+        total += 1
+        bc = props.get("basic_category")
+        if bc:
+            counts[bc] += 1
+            if need_rec_dedup and bc in recreation.CATEGORIES:
+                places_by_cat.setdefault(bc, []).append((feat_lat, feat_lon))
+        else:
+            uncategorized += 1
+
+    for layer, feat_lat, feat_lon, _dist_m, _area, props in base_feats:
+        cls_map = recreation.SOURCES.get(layer)
+        if not cls_map:
+            continue
+        slug = cls_map.get(props.get("class"))
+        if not slug:
+            continue
+        if _pmtiles_rec_matches_places_nearby(feat_lat, feat_lon, slug, places_by_cat):
+            continue
+        total += 1
+        counts[slug] += 1
+
+    ranked = counts.most_common()
+    top = ranked[:MAX_ROWS]
+    other_categories_count = sum(n for _, n in ranked[MAX_ROWS:])
+    return {
+        "center": {"lat": lat, "lon": lon},
+        "radius_m": eff_radius,
+        "total_places": total,
+        "top_categories": [{"category": c, "count": n} for c, n in top],
+        "other_categories_count": other_categories_count,
+        "uncategorized_count": uncategorized,
+    }
+
+
 def find_places(
     lat: float,
     lon: float,
@@ -1264,14 +1558,6 @@ def find_places(
     # clamped to a non-negative int.
     limit = max(0, min(int(limit), MAX_ROWS))
     offset = max(0, int(offset))
-    upstream = _upstream_glob()
-    missing = set(_check_schema(upstream))
-    if within_polygon is not None:
-        params = {"lat": lat, "lon": lon}
-        geo_filters, bbox = _within_polygon_filters(within_polygon, params)
-        bbox_filter, distance_filter = geo_filters
-    else:
-        bbox_filter, distance_filter, params, bbox, _radius_m = area_geometry(lat, lon, radius_m)
     rec_types = recreation.matching_types(
         category=category,
         categories=categories,
@@ -1281,6 +1567,34 @@ def find_places(
         has_website=has_website,
         has_phone=has_phone,
     )
+    if within_polygon is None:
+        pm_results = _pmtiles_find_places(
+            lat,
+            lon,
+            radius_m,
+            category=category,
+            categories=categories,
+            name=name,
+            min_confidence=min_confidence,
+            operating_status=operating_status,
+            brand=brand,
+            has_website=has_website,
+            has_phone=has_phone,
+            limit=limit,
+            offset=offset,
+            allow_name_fallback=allow_name_fallback,
+            rec_types=rec_types,
+        )
+        if pm_results is not None:
+            return pm_results
+    upstream = _upstream_glob()
+    missing = set(_check_schema(upstream))
+    if within_polygon is not None:
+        params = {"lat": lat, "lon": lon}
+        geo_filters, bbox = _within_polygon_filters(within_polygon, params)
+        bbox_filter, distance_filter = geo_filters
+    else:
+        bbox_filter, distance_filter, params, bbox, _radius_m = area_geometry(lat, lon, radius_m)
     from_source, has_recreation = _places_source(bbox, recreation_types=rec_types)
     base_filters = [bbox_filter, distance_filter]
     base_filters.extend(_name_filter(missing, has_recreation))
@@ -2199,6 +2513,9 @@ def summarize_area(lat: float, lon: float, radius_m: float = 1000) -> dict:
     place counts as uncategorized (top_categories comes back empty) rather
     than failing the call — see degraded_fields().
     """
+    pm_summary = _pmtiles_summarize_area(lat, lon, radius_m)
+    if pm_summary is not None:
+        return pm_summary
     upstream = _upstream_glob()
     missing = set(_check_schema(upstream))
     bbox_filter, distance_filter, params, bbox, effective_radius_m = area_geometry(

@@ -28,7 +28,7 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 static CLIENT: OnceLock<Client> = OnceLock::new();
 
-fn runtime() -> &'static Runtime {
+pub(crate) fn runtime() -> &'static Runtime {
     RUNTIME.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
@@ -38,7 +38,7 @@ fn runtime() -> &'static Runtime {
     })
 }
 
-fn client() -> &'static Client {
+pub(crate) fn client() -> &'static Client {
     CLIENT.get_or_init(|| {
         Client::builder()
             .timeout(Duration::from_secs(REQUEST_TIMEOUT_S))
@@ -61,7 +61,7 @@ fn s3_to_https(url: &str) -> Option<String> {
     }
 }
 
-fn sha256_hex16(input: &str) -> String {
+pub(crate) fn sha256_hex16(input: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(input.as_bytes());
     let digest = hasher.finalize();
@@ -73,7 +73,7 @@ fn sha256_hex16(input: &str) -> String {
 }
 
 /// Issue a single HTTP Range GET with a hedged retry if the primary stalls past HEDGE_DELAY_MS.
-async fn get_range_hedged(
+pub(crate) async fn get_range_hedged(
     client: &Client,
     url: &str,
     range_header: &str,
